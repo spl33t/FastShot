@@ -27,12 +27,14 @@ if ($null -ne $existing) {
     $notes = [string]$existing.body
 } else {
     $notes = [IO.File]::ReadAllText((Join-Path $directory 'RELEASE_NOTES.md'))
-    $createArguments = @('release','create',$tag,'--repo',$env:GH_REPO,'--verify-tag','--draft','--title',"FastShot $tag",'--notes-file',(Join-Path $directory 'RELEASE_NOTES.md'))
-    if ($env:RELEASE_VERSION -match '-') { $createArguments += '--prerelease' }
-    & gh @createArguments
+    # Keep the ID returned by creation: the list endpoint can lag behind a new draft.
+    $createFile = Join-Path $env:RUNNER_TEMP 'fastshot-create-release.json'
+    $createBody = [ordered]@{ tag_name = $tag; name = "FastShot $tag"; body = $notes; draft = $true; prerelease = ($env:RELEASE_VERSION -match '-') }
+    [IO.File]::WriteAllText($createFile,($createBody | ConvertTo-Json),(New-Object System.Text.UTF8Encoding -ArgumentList $false))
+    $createdJson = gh api --method POST "repos/$env:GH_REPO/releases" --input $createFile
     if ($LASTEXITCODE -ne 0) { throw 'Could not create the draft release' }
-    $existing = Find-Release
-    if ($null -eq $existing) { throw 'Could not find the created draft release' }
+    $existing = ($createdJson -join "`n") | ConvertFrom-Json
+    if (-not $existing.id -or $existing.tag_name -ne $tag -or -not $existing.draft) { throw 'Invalid created draft release' }
 }
 
 # Replacing existing assets is intentional: a manual run can rebuild an existing tag in Actions.

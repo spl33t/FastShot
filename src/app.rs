@@ -245,6 +245,12 @@ enum TextFrameDrag {
 
 type OcrReply = (u64, Result<ocr::Recognition, String>);
 
+#[derive(Clone, Copy)]
+struct OcrDrag {
+    start: Pos2,
+    offset: Vec2,
+}
+
 pub struct ScreenText {
     document: Document,
     fonts: Fonts,
@@ -268,7 +274,7 @@ pub struct ScreenText {
     show_ocr: bool,
     ocr_selection: TextSelection,
     ocr_origin: Pos2,
-    ocr_dragging: bool,
+    ocr_drag: Option<OcrDrag>,
     ocr_edit: bool,
     ocr_request: u64,
     sender: mpsc::Sender<OcrReply>,
@@ -391,7 +397,7 @@ impl ScreenText {
             show_ocr: false,
             ocr_selection: TextSelection::default(),
             ocr_origin: Pos2::ZERO,
-            ocr_dragging: false,
+            ocr_drag: None,
             ocr_edit: false,
             ocr_request: 0,
             sender,
@@ -494,7 +500,7 @@ impl ScreenText {
         self.ocr_text.clear();
         self.ocr_selection = TextSelection::default();
         self.ocr_origin = Pos2::new(x as f32, y as f32);
-        self.ocr_dragging = false;
+        self.ocr_drag = None;
         self.ocr_edit = false;
         let image = image::imageops::crop_imm(&self.document.base, x, y, w, h).to_image();
         let sender = self.sender.clone();
@@ -531,7 +537,7 @@ impl ScreenText {
         self.show_ocr = false;
         self.ocr_busy = false;
         self.ocr_edit = false;
-        self.ocr_dragging = false;
+        self.ocr_drag = None;
         self.ocr_selection = TextSelection::default();
         self.ocr_request += 1; // Ignore a worker that finishes after leaving OCR.
     }
@@ -1010,7 +1016,8 @@ impl ScreenText {
             .interact_pointer_pos()
             .or_else(|| response.hover_pos())
             .or_else(|| {
-                self.ocr_dragging
+                self.ocr_drag
+                    .is_some()
                     .then(|| ctx.input(|input| input.pointer.latest_pos()))
                     .flatten()
             });
@@ -1031,9 +1038,9 @@ impl ScreenText {
         let pressed = response.is_pointer_button_down_on()
             && ctx.input(|input| input.pointer.primary_pressed());
         let released = ctx.input(|input| input.pointer.primary_released());
-        if (pressed || response.drag_started()) && !self.ocr_dragging {
+        if (pressed || response.drag_started()) && self.ocr_drag.is_none() {
             let start = ctx.input(|input| input.pointer.press_origin()).or(point);
-            self.ocr_dragging = false;
+            self.ocr_drag = None;
             if let Some(start) = start {
                 if let Some(handle) = handle_at(start)
                     && let Some(range) = self.ocr_selection.range()
@@ -1045,28 +1052,48 @@ impl ScreenText {
                     };
                     self.ocr_selection.select(fixed, false);
                     self.ocr_selection.select(moving, true);
-                    self.ocr_dragging = true;
+                    let bounds = self.ocr_selection.words[moving].bounds;
+                    let target = screen.min
+                        + Vec2::new(
+                            if handle == 0 {
+                                bounds.left()
+                            } else {
+                                bounds.right()
+                            },
+                            bounds.center().y,
+                        ) * scale;
+                    self.ocr_drag = Some(OcrDrag {
+                        start,
+                        offset: start - target,
+                    });
                 } else if let Some(word) = self.ocr_selection.word_at(image_point(start)) {
                     self.ocr_selection.select(word, shift);
-                    self.ocr_dragging = true;
+                    self.ocr_drag = Some(OcrDrag {
+                        start,
+                        offset: Vec2::ZERO,
+                    });
                 } else {
                     self.ocr_selection.clear();
                 }
             }
         }
-        if self.ocr_dragging
+        if let Some(drag) = self.ocr_drag
             && (ctx.input(|input| input.pointer.primary_down()) || released)
             && let Some(point) = point
-            && let Some(word) = self.ocr_selection.nearest_word(image_point(point))
+            && point.distance(drag.start) > 1.0
+            && let Some(word) = self
+                .ocr_selection
+                .nearest_word(image_point(point - drag.offset))
         {
             self.ocr_selection.select(word, true);
         }
         if response.clicked()
             && let Some(point) = point
+            && handle_at(point).is_none()
         {
             if let Some(word) = self.ocr_selection.word_at(image_point(point)) {
                 self.ocr_selection.select(word, shift);
-            } else if handle_at(point).is_none() {
+            } else {
                 self.ocr_selection.clear();
             }
         }
@@ -1079,7 +1106,7 @@ impl ScreenText {
             });
         }
         if released {
-            self.ocr_dragging = false;
+            self.ocr_drag = None;
         }
 
         let to_screen = |rect: Rect| {
@@ -1110,10 +1137,10 @@ impl ScreenText {
                 painter.circle_stroke(handle, 4.0, Stroke::new(1.0_f32, Color32::WHITE));
             }
         }
-        if response.hovered() || self.ocr_dragging {
+        if response.hovered() || self.ocr_drag.is_some() {
             let cursor = if self.ocr_busy {
                 egui::CursorIcon::Progress
-            } else if self.ocr_dragging {
+            } else if self.ocr_drag.is_some() {
                 egui::CursorIcon::Text
             } else if point.is_some_and(|point| handle_at(point).is_some()) {
                 egui::CursorIcon::Grab
@@ -2111,6 +2138,50 @@ mod tests {
                 .any(|command| matches!(command, egui::OutputCommand::CopyImage(_)))
         );
         assert!(app.finish_next_frame);
+    }
+
+    #[test]
+    fn text_selection_handles_keep_their_grab_offset_above_a_tightly_spaced_row() {
+        let (ctx, mut app) = ocr_app();
+        for word in &mut app.ocr_selection.words[2..] {
+            word.bounds = word.bounds.translate(Vec2::new(0.0, -18.0));
+        }
+        app.ocr_selection.select_all();
+        let mut time = 0.0;
+        for _ in 0..4 {
+            frame(&mut app, &ctx, &mut time, Vec::new());
+        }
+        let left = app.ocr_handles(ctx.content_rect()).unwrap()[0];
+        assert_eq!(
+            app.ocr_selection.word_at(left),
+            Some(2),
+            "The handle visually overlaps the next row"
+        );
+        click(&mut app, &ctx, &mut time, left);
+        assert_eq!(
+            app.ocr_selection.range(),
+            Some(0..=3),
+            "Pressing a handle must not select the word below it"
+        );
+        drag_path(
+            &mut app,
+            &ctx,
+            &mut time,
+            &[left, left + Vec2::new(70.0, 0.0)],
+        );
+        assert_eq!(
+            app.ocr_selection.range(),
+            Some(1..=3),
+            "Horizontal movement stays on the endpoint's text row"
+        );
+        let right = app.ocr_handles(ctx.content_rect()).unwrap()[1];
+        drag_path(
+            &mut app,
+            &ctx,
+            &mut time,
+            &[right, right - Vec2::new(70.0, 0.0)],
+        );
+        assert_eq!(app.ocr_selection.range(), Some(1..=2));
     }
 
     #[test]
