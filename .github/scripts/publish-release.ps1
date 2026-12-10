@@ -7,24 +7,38 @@ $tag = $env:RELEASE_TAG
 $directory = $env:ARTIFACT_DIRECTORY
 $assetNames = @('FastShot.exe',"FastShot-v$env:RELEASE_VERSION-windows-x64.zip",'THIRD_PARTY_NOTICES.txt','BUILD_INFO.json','SHA256SUMS.txt')
 $assets = @($assetNames | ForEach-Object { (Get-Item -LiteralPath (Join-Path $directory $_)).FullName })
-$errorFile = Join-Path $env:RUNNER_TEMP 'fastshot-release-query.txt'
-$existingJson = gh api "repos/$env:GH_REPO/releases/tags/$tag" 2> $errorFile
-if ($LASTEXITCODE -eq 0) {
-    $existing = ($existingJson -join "`n") | ConvertFrom-Json
+function Find-Release {
+    # The releases/tags endpoint only returns published releases. Include drafts
+    # so a new release can be verified before publication and a retry can reuse it.
+    $pagesJson = gh api --paginate --slurp "repos/$env:GH_REPO/releases?per_page=100"
+    if ($LASTEXITCODE -ne 0) { throw 'Could not query the existing releases' }
+    $pages = ($pagesJson -join "`n") | ConvertFrom-Json
+    $matchingReleases = @(foreach ($page in $pages) {
+        foreach ($release in $page) {
+            if ($release.tag_name -eq $tag) { $release }
+        }
+    })
+    if ($matchingReleases.Count -gt 1) { throw "Multiple releases exist for $tag" }
+    if ($matchingReleases.Count -eq 1) { return $matchingReleases[0] }
+}
+
+$existing = Find-Release
+if ($null -ne $existing) {
     $notes = [string]$existing.body
 } else {
-    if ([IO.File]::ReadAllText($errorFile) -notmatch 'HTTP 404') { throw 'Could not query the existing release' }
     $notes = [IO.File]::ReadAllText((Join-Path $directory 'RELEASE_NOTES.md'))
     $createArguments = @('release','create',$tag,'--repo',$env:GH_REPO,'--verify-tag','--draft','--title',"FastShot $tag",'--notes-file',(Join-Path $directory 'RELEASE_NOTES.md'))
     if ($env:RELEASE_VERSION -match '-') { $createArguments += '--prerelease' }
     & gh @createArguments
     if ($LASTEXITCODE -ne 0) { throw 'Could not create the draft release' }
+    $existing = Find-Release
+    if ($null -eq $existing) { throw 'Could not find the created draft release' }
 }
 
 # Replacing existing assets is intentional: a manual run can rebuild an existing tag in Actions.
 & gh release upload $tag @assets --clobber --repo $env:GH_REPO
 if ($LASTEXITCODE -ne 0) { throw 'Release asset upload failed' }
-$remoteJson = gh api "repos/$env:GH_REPO/releases/tags/$tag"
+$remoteJson = gh api "repos/$env:GH_REPO/releases/$($existing.id)"
 if ($LASTEXITCODE -ne 0) { throw 'Could not verify the uploaded assets' }
 $remote = ($remoteJson -join "`n") | ConvertFrom-Json
 foreach ($name in $assetNames) {
