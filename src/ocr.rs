@@ -52,6 +52,34 @@ pub struct OcrLanguage {
     pub name: String,
 }
 
+#[derive(Clone, Debug)]
+pub struct Word {
+    pub text: String,
+    /// x, y, width and height in the original, unscaled image.
+    pub bounds: [f32; 4],
+}
+
+#[derive(Clone, Debug)]
+pub struct Line {
+    pub text: String,
+    pub words: Vec<Word>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Recognition {
+    pub lines: Vec<Line>,
+}
+
+impl Recognition {
+    pub fn text(&self) -> String {
+        self.lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
 pub fn languages() -> Result<Vec<OcrLanguage>> {
     let _apartment = Apartment::new()?;
     let languages = OcrEngine::AvailableRecognizerLanguages()?;
@@ -67,8 +95,13 @@ pub fn languages() -> Result<Vec<OcrLanguage>> {
 }
 
 pub fn recognize(image: &RgbaImage, language_tag: &str) -> Result<String> {
+    Ok(recognize_words(image, language_tag)?.text())
+}
+
+pub fn recognize_words(image: &RgbaImage, language_tag: &str) -> Result<Recognition> {
     let _apartment = Apartment::new()?;
-    let image = prepare_image(image, OcrEngine::MaxImageDimension()?)?;
+    let prepared = prepare_image(image, OcrEngine::MaxImageDimension()?)?;
+    let image = &prepared.image;
     let language = Language::CreateLanguage(&HSTRING::from(language_tag))?;
     let engine = OcrEngine::TryCreateFromLanguage(&language)
         .context("Для выбранного языка не установлен компонент распознавания Windows")?;
@@ -87,14 +120,47 @@ pub fn recognize(image: &RgbaImage, language_tag: &str) -> Result<String> {
     )?;
     let result = engine.RecognizeAsync(&bitmap)?.get()?;
     let lines = result.Lines()?;
-    let mut text = Vec::new();
+    let mut recognition = Recognition::default();
     for index in 0..lines.Size()? {
-        text.push(lines.GetAt(index)?.Text()?.to_string());
+        let line = lines.GetAt(index)?;
+        let words = line.Words()?;
+        let mut mapped = Vec::new();
+        for index in 0..words.Size()? {
+            let word = words.GetAt(index)?;
+            let bounds = word.BoundingRect()?;
+            mapped.push(Word {
+                text: word.Text()?.to_string(),
+                bounds: prepared.source_bounds([bounds.X, bounds.Y, bounds.Width, bounds.Height]),
+            });
+        }
+        recognition.lines.push(Line {
+            text: line.Text()?.to_string(),
+            words: mapped,
+        });
     }
-    Ok(text.join("\n"))
+    Ok(recognition)
 }
 
-fn prepare_image(source: &RgbaImage, maximum: u32) -> Result<RgbaImage> {
+struct PreparedImage {
+    image: RgbaImage,
+    offset: [f32; 2],
+    scale: [f32; 2],
+    source_size: [f32; 2],
+}
+
+impl PreparedImage {
+    fn source_bounds(&self, bounds: [f32; 4]) -> [f32; 4] {
+        let [x, y, width, height] = bounds;
+        let left = ((x - self.offset[0]) / self.scale[0]).clamp(0.0, self.source_size[0]);
+        let top = ((y - self.offset[1]) / self.scale[1]).clamp(0.0, self.source_size[1]);
+        let right = ((x + width - self.offset[0]) / self.scale[0]).clamp(left, self.source_size[0]);
+        let bottom =
+            ((y + height - self.offset[1]) / self.scale[1]).clamp(top, self.source_size[1]);
+        [left, top, right - left, bottom - top]
+    }
+}
+
+fn prepare_image(source: &RgbaImage, maximum: u32) -> Result<PreparedImage> {
     if source.width() == 0 || source.height() == 0 {
         bail!("Снимок пуст")
     }
@@ -131,7 +197,15 @@ fn prepare_image(source: &RgbaImage, maximum: u32) -> Result<RgbaImage> {
     let x = (output.width() - width) / 2;
     let y = (output.height() - height) / 2;
     image::imageops::overlay(&mut output, &resized, x as i64, y as i64);
-    Ok(output)
+    Ok(PreparedImage {
+        image: output,
+        offset: [x as f32, y as f32],
+        scale: [
+            width as f32 / source.width() as f32,
+            height as f32 / source.height() as f32,
+        ],
+        source_size: [source.width() as f32, source.height() as f32],
+    })
 }
 
 #[cfg(test)]
@@ -146,10 +220,10 @@ mod tests {
         source.put_pixel(12, 4, Rgba([255; 4]));
         let original = source.clone();
         let prepared = prepare_image(&source, 2600).unwrap();
-        assert_eq!(prepared.dimensions(), (128, 64));
-        assert_eq!(*prepared.get_pixel(0, 0), Rgba([28, 30, 34, 255]));
-        assert_eq!(*prepared.get_pixel(127, 63), Rgba([28, 30, 34, 255]));
-        assert!(prepared.pixels().any(|pixel| pixel[0] > 200));
+        assert_eq!(prepared.image.dimensions(), (128, 64));
+        assert_eq!(*prepared.image.get_pixel(0, 0), Rgba([28, 30, 34, 255]));
+        assert_eq!(*prepared.image.get_pixel(127, 63), Rgba([28, 30, 34, 255]));
+        assert!(prepared.image.pixels().any(|pixel| pixel[0] > 200));
         assert_eq!(source, original);
     }
 
@@ -158,9 +232,35 @@ mod tests {
         for (width, height) in [(800, 2), (2, 800), (1, 1)] {
             let prepared =
                 prepare_image(&RgbaImage::from_pixel(width, height, Rgba([255; 4])), 128).unwrap();
-            assert!((64..=128).contains(&prepared.width()));
-            assert!((64..=128).contains(&prepared.height()));
-            assert!(prepared.pixels().all(|pixel| *pixel == Rgba([255; 4])));
+            assert!((64..=128).contains(&prepared.image.width()));
+            assert!((64..=128).contains(&prepared.image.height()));
+            assert!(
+                prepared
+                    .image
+                    .pixels()
+                    .all(|pixel| *pixel == Rgba([255; 4]))
+            );
+        }
+    }
+
+    #[test]
+    fn word_bounds_map_back_through_padding_upscaling_and_downscaling() {
+        for (width, height, maximum) in [(125, 19, 2600), (3001, 1501, 128)] {
+            let prepared = prepare_image(&RgbaImage::new(width, height), maximum).unwrap();
+            let original = [10.0, 4.0, 25.0, 8.0];
+            let mapped = prepared.source_bounds([
+                original[0] * prepared.scale[0] + prepared.offset[0],
+                original[1] * prepared.scale[1] + prepared.offset[1],
+                original[2] * prepared.scale[0],
+                original[3] * prepared.scale[1],
+            ]);
+            for (expected, actual) in original.into_iter().zip(mapped) {
+                assert!((expected - actual).abs() < 0.001);
+            }
+            assert_eq!(
+                prepared.source_bounds([-10.0, -10.0, 100000.0, 100000.0]),
+                [0.0, 0.0, width as f32, height as f32]
+            );
         }
     }
 

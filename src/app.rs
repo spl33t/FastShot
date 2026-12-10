@@ -1,7 +1,9 @@
 use crate::{
     document::{Alignment, Document, Fonts, Mark, MarkKind, TextNote},
     native::{self, Capture, NativeWindow},
-    ocr, overlay_layout as layout,
+    ocr,
+    ocr_selection::TextSelection,
+    overlay_layout as layout,
 };
 use ab_glyph::Font;
 use eframe::egui::{
@@ -241,6 +243,8 @@ enum TextFrameDrag {
     Resize(usize, usize, Pos2, Rect),
 }
 
+type OcrReply = (u64, Result<ocr::Recognition, String>);
+
 pub struct ScreenText {
     document: Document,
     fonts: Fonts,
@@ -262,9 +266,13 @@ pub struct ScreenText {
     ocr_busy: bool,
     ocr_text: String,
     show_ocr: bool,
+    ocr_selection: TextSelection,
+    ocr_origin: Pos2,
+    ocr_dragging: bool,
+    ocr_edit: bool,
     ocr_request: u64,
-    sender: mpsc::Sender<(u64, Result<String, String>)>,
-    receiver: mpsc::Receiver<(u64, Result<String, String>)>,
+    sender: mpsc::Sender<OcrReply>,
+    receiver: mpsc::Receiver<OcrReply>,
     window: NativeWindow,
     finish_next_frame: bool,
     error: Option<String>,
@@ -381,6 +389,10 @@ impl ScreenText {
             ocr_busy: false,
             ocr_text: String::new(),
             show_ocr: false,
+            ocr_selection: TextSelection::default(),
+            ocr_origin: Pos2::ZERO,
+            ocr_dragging: false,
+            ocr_edit: false,
             ocr_request: 0,
             sender,
             receiver,
@@ -466,17 +478,30 @@ impl ScreenText {
                 Some("Установите компонент OCR нужного языка в параметрах языка Windows.".into());
             return;
         };
+        let language = language.tag.clone();
+        self.select_tool(Tool::Move);
+        self.drag = None;
+        self.text_frame_drag = None;
+        ctx.memory_mut(|memory| {
+            if let Some(focused) = memory.focused() {
+                memory.surrender_focus(focused);
+            }
+        });
         self.ocr_request += 1;
         let request = self.ocr_request;
         self.ocr_busy = true;
         self.show_ocr = true;
         self.ocr_text.clear();
+        self.ocr_selection = TextSelection::default();
+        self.ocr_origin = Pos2::new(x as f32, y as f32);
+        self.ocr_dragging = false;
+        self.ocr_edit = false;
         let image = image::imageops::crop_imm(&self.document.base, x, y, w, h).to_image();
-        let language = language.tag.clone();
         let sender = self.sender.clone();
         let ctx = ctx.clone();
         thread::spawn(move || {
-            let result = ocr::recognize(&image, &language).map_err(|error| format!("{error:#}"));
+            let result =
+                ocr::recognize_words(&image, &language).map_err(|error| format!("{error:#}"));
             let _ = sender.send((request, result));
             ctx.request_repaint();
         });
@@ -494,10 +519,28 @@ impl ScreenText {
         self.focus_editor = false;
     }
     fn select_tool(&mut self, tool: Tool) {
+        self.close_ocr();
         self.tool = tool;
         self.show_text_settings = tool == Tool::Text;
         if tool != Tool::Text {
             self.selected_note = None;
+        }
+    }
+
+    fn close_ocr(&mut self) {
+        self.show_ocr = false;
+        self.ocr_busy = false;
+        self.ocr_edit = false;
+        self.ocr_dragging = false;
+        self.ocr_selection = TextSelection::default();
+        self.ocr_request += 1; // Ignore a worker that finishes after leaving OCR.
+    }
+
+    fn copy_ocr_selection(&mut self, ctx: &egui::Context) {
+        if let Some(text) = self.ocr_selection.selected_text() {
+            ctx.copy_text(text);
+            self.finish_next_frame = true;
+            ctx.request_repaint();
         }
     }
     fn checkpoint(&mut self) {
@@ -799,7 +842,10 @@ impl ScreenText {
                         3.0,
                         3.0,
                     ));
-                    for handle in layout::handles(selection) {
+                    for handle in layout::handles(selection)
+                        .into_iter()
+                        .filter(|_| !self.show_ocr)
+                    {
                         let bounds = Rect::from_center_size(handle, Vec2::splat(5.0));
                         painter.rect_filled(bounds, 0.0, Color32::from_rgb(45, 48, 53));
                         painter.rect_stroke(
@@ -828,6 +874,10 @@ impl ScreenText {
                 } else {
                     painter.rect_filled(rect, 0.0, Color32::from_black_alpha(150));
                     self.paint_annotations(&painter, screen);
+                }
+                if self.show_ocr {
+                    self.ocr_canvas(ctx, &response, &painter, screen);
+                    return;
                 }
                 if let Some(point) = response.interact_pointer_pos() {
                     if response.drag_started() {
@@ -937,6 +987,147 @@ impl ScreenText {
             });
     }
 
+    fn ocr_handles(&self, screen: Rect) -> Option<[Pos2; 2]> {
+        let range = self.ocr_selection.range()?;
+        let first = &self.ocr_selection.words[*range.start()];
+        let last = &self.ocr_selection.words[*range.end()];
+        let scale = self.scale(screen);
+        Some([
+            screen.min + first.bounds.left_bottom().to_vec2() * scale + Vec2::new(0.0, 7.0),
+            screen.min + last.bounds.right_bottom().to_vec2() * scale + Vec2::new(0.0, 7.0),
+        ])
+    }
+
+    fn ocr_canvas(
+        &mut self,
+        ctx: &egui::Context,
+        response: &egui::Response,
+        painter: &egui::Painter,
+        screen: Rect,
+    ) {
+        let scale = self.scale(screen);
+        let point = response
+            .interact_pointer_pos()
+            .or_else(|| response.hover_pos())
+            .or_else(|| {
+                self.ocr_dragging
+                    .then(|| ctx.input(|input| input.pointer.latest_pos()))
+                    .flatten()
+            });
+        let handles = self.ocr_handles(screen);
+        let handle_at = |point: Pos2| {
+            handles.and_then(|handles| {
+                handles
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, handle)| handle.distance(point) <= 10.0)
+                    .min_by(|(_, a), (_, b)| a.distance_sq(point).total_cmp(&b.distance_sq(point)))
+                    .map(|(index, _)| index)
+            })
+        };
+        let image_point = |point: Pos2| Pos2::ZERO + (point - screen.min) / scale;
+        let shift = ctx.input(|input| input.modifiers.shift);
+
+        let pressed = response.is_pointer_button_down_on()
+            && ctx.input(|input| input.pointer.primary_pressed());
+        let released = ctx.input(|input| input.pointer.primary_released());
+        if (pressed || response.drag_started()) && !self.ocr_dragging {
+            let start = ctx.input(|input| input.pointer.press_origin()).or(point);
+            self.ocr_dragging = false;
+            if let Some(start) = start {
+                if let Some(handle) = handle_at(start)
+                    && let Some(range) = self.ocr_selection.range()
+                {
+                    let (moving, fixed) = if handle == 0 {
+                        (*range.start(), *range.end())
+                    } else {
+                        (*range.end(), *range.start())
+                    };
+                    self.ocr_selection.select(fixed, false);
+                    self.ocr_selection.select(moving, true);
+                    self.ocr_dragging = true;
+                } else if let Some(word) = self.ocr_selection.word_at(image_point(start)) {
+                    self.ocr_selection.select(word, shift);
+                    self.ocr_dragging = true;
+                } else {
+                    self.ocr_selection.clear();
+                }
+            }
+        }
+        if self.ocr_dragging
+            && (ctx.input(|input| input.pointer.primary_down()) || released)
+            && let Some(point) = point
+            && let Some(word) = self.ocr_selection.nearest_word(image_point(point))
+        {
+            self.ocr_selection.select(word, true);
+        }
+        if response.clicked()
+            && let Some(point) = point
+        {
+            if let Some(word) = self.ocr_selection.word_at(image_point(point)) {
+                self.ocr_selection.select(word, shift);
+            } else if handle_at(point).is_none() {
+                self.ocr_selection.clear();
+            }
+        }
+        if response.clicked() || response.drag_started() {
+            // Clicking back on the screenshot leaves the optional text editor.
+            ctx.memory_mut(|memory| {
+                if let Some(focused) = memory.focused() {
+                    memory.surrender_focus(focused);
+                }
+            });
+        }
+        if released {
+            self.ocr_dragging = false;
+        }
+
+        let to_screen = |rect: Rect| {
+            Rect::from_min_size(screen.min + rect.min.to_vec2() * scale, rect.size() * scale)
+        };
+        for word in &self.ocr_selection.words {
+            painter.rect_filled(
+                to_screen(word.bounds).expand(1.0),
+                1.0,
+                Color32::from_rgba_unmultiplied(70, 145, 245, 20),
+            );
+        }
+        for highlight in self.ocr_selection.highlights() {
+            painter.rect_filled(
+                to_screen(highlight).expand(1.0),
+                1.0,
+                Color32::from_rgba_unmultiplied(55, 130, 245, 100),
+            );
+        }
+        let blue = Color32::from_rgb(55, 130, 245);
+        if let Some(handles) = self.ocr_handles(screen) {
+            for handle in handles {
+                painter.line_segment(
+                    [handle - Vec2::new(0.0, 7.0), handle],
+                    Stroke::new(1.5_f32, blue),
+                );
+                painter.circle_filled(handle, 4.0, blue);
+                painter.circle_stroke(handle, 4.0, Stroke::new(1.0_f32, Color32::WHITE));
+            }
+        }
+        if response.hovered() || self.ocr_dragging {
+            let cursor = if self.ocr_busy {
+                egui::CursorIcon::Progress
+            } else if self.ocr_dragging {
+                egui::CursorIcon::Text
+            } else if point.is_some_and(|point| handle_at(point).is_some()) {
+                egui::CursorIcon::Grab
+            } else if point
+                .is_some_and(|point| self.ocr_selection.word_at(image_point(point)).is_some())
+            {
+                egui::CursorIcon::Text
+            } else {
+                egui::CursorIcon::Default
+            };
+            ctx.set_cursor_icon(cursor);
+        }
+    }
+
     fn paint_annotations(&self, painter: &egui::Painter, screen: Rect) {
         // The selection defines the exported crop, not the editing surface.
         let scale = self.scale(screen);
@@ -990,7 +1181,8 @@ impl ScreenText {
                         (Tool::Highlighter, Icon::Highlighter, "Маркер (H)"),
                         (Tool::Text, Icon::Text, "Текст (T)"),
                     ] {
-                        let button = icon_button(ui, icon, self.tool == tool, help);
+                        let button =
+                            icon_button(ui, icon, self.tool == tool && !self.show_ocr, help);
                         #[cfg(test)]
                         if tool == Tool::Text {
                             self.text_button = Some(button.rect);
@@ -1027,10 +1219,11 @@ impl ScreenText {
             .show(ctx, |ui| {
                 panel_frame().show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        if icon_button(ui, Icon::Ocr, self.show_ocr, "Распознать текст").clicked()
+                        if icon_button(ui, Icon::Ocr, self.show_ocr, "Выделить текст на снимке")
+                            .clicked()
                         {
                             if self.show_ocr {
-                                self.show_ocr = false;
+                                self.close_ocr();
                             } else {
                                 self.recognize(ctx, screen);
                             }
@@ -1452,24 +1645,41 @@ impl ScreenText {
     }
 
     fn ocr_popup(&mut self, ctx: &egui::Context, screen: Rect, actions: Pos2) {
+        let size = Vec2::new(340.0, if self.ocr_edit { 245.0 } else { 62.0 });
+        let x = self
+            .selection
+            .map_or(actions.x, |selection| selection.right() - size.x);
+        let below = Pos2::new(x, actions.y + self.action_size.y + 6.0);
+        let above = Pos2::new(
+            x,
+            self.selection
+                .map_or(actions.y, |selection| selection.top())
+                - size.y
+                - 6.0,
+        );
         let position = layout::fit_popup(
-            actions + Vec2::new(0.0, 36.0),
-            Vec2::new(370.0, 245.0),
+            if below.y + size.y <= screen.bottom() {
+                below
+            } else if above.y >= screen.top() + 4.0 {
+                above
+            } else {
+                Pos2::new(x, actions.y - size.y - 6.0)
+            },
+            size,
             screen,
         );
         egui::Area::new(egui::Id::new("ocr-result"))
             .order(egui::Order::Foreground)
             .fixed_pos(position)
             .show(ctx, |ui| {
-                panel_frame().inner_margin(9.0).show(ui, |ui| {
-                    ui.set_width(350.0);
-                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 6.0);
+                panel_frame().inner_margin(5.0).show(ui, |ui| {
+                    ui.set_width(330.0);
+                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
                     ui.horizontal(|ui| {
-                        ui.strong("Текст");
                         if !self.languages.is_empty() {
                             let mut language = self.language;
                             egui::ComboBox::from_id_salt("ocr-language")
-                                .width(120.0)
+                                .width(100.0)
                                 .selected_text(&self.languages[language].name)
                                 .show_ui(ui, |ui| {
                                     for (index, item) in self.languages.iter().enumerate() {
@@ -1481,9 +1691,53 @@ impl ScreenText {
                                 self.recognize(ctx, screen);
                             }
                         }
-                        if icon_button(ui, Icon::Close, false, "Закрыть результат").clicked()
+                        if ui
+                            .add_enabled_ui(
+                                !self.ocr_busy && self.ocr_selection.range().is_some(),
+                                |ui| {
+                                    icon_button(
+                                        ui,
+                                        Icon::Copy,
+                                        false,
+                                        "Копировать выделенный текст (Ctrl+C)",
+                                    )
+                                },
+                            )
+                            .inner
+                            .clicked()
                         {
-                            self.show_ocr = false;
+                            self.copy_ocr_selection(ctx);
+                        }
+                        if ui
+                            .add_enabled(
+                                !self.ocr_busy && !self.ocr_text.is_empty(),
+                                egui::Button::new("Весь текст"),
+                            )
+                            .on_hover_text("Скопировать весь распознанный текст")
+                            .clicked()
+                        {
+                            ctx.copy_text(self.ocr_text.clone());
+                            self.finish_next_frame = true;
+                            ctx.request_repaint();
+                        }
+                        if ui
+                            .add_enabled_ui(!self.ocr_busy && !self.ocr_text.is_empty(), |ui| {
+                                icon_button(
+                                    ui,
+                                    Icon::Pen,
+                                    self.ocr_edit,
+                                    "Править распознанный текст",
+                                )
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            self.ocr_edit = !self.ocr_edit;
+                        }
+                        if icon_button(ui, Icon::Close, false, "Выйти из выделения текста (Esc)")
+                            .clicked()
+                        {
+                            self.close_ocr();
                         }
                     });
                     if self.ocr_busy {
@@ -1491,18 +1745,23 @@ impl ScreenText {
                             ui.spinner();
                             ui.label("Распознаём…");
                         });
-                    } else {
+                    } else if self.ocr_edit {
                         ui.add(
                             egui::TextEdit::multiline(&mut self.ocr_text)
                                 .desired_rows(6)
-                                .desired_width(350.0)
+                                .desired_width(330.0)
                                 .hint_text("Текст не найден"),
                         );
-                        if ui.button("Копировать текст").clicked() {
+                        if ui.button("Копировать исправленный текст").clicked()
+                        {
                             ctx.copy_text(self.ocr_text.clone());
                             self.finish_next_frame = true;
                             ctx.request_repaint();
                         }
+                    } else if self.ocr_text.is_empty() {
+                        ui.small("Текст не найден. Попробуйте выбрать другой язык.");
+                    } else {
+                        ui.small("Выделите слова на снимке · Ctrl+C · Ctrl+A — всё");
                     }
                 });
             });
@@ -1556,10 +1815,13 @@ impl ScreenText {
             }
             self.ocr_busy = false;
             match result {
-                Ok(text) => self.ocr_text = text,
+                Ok(recognition) => {
+                    self.ocr_text = recognition.text();
+                    self.ocr_selection = TextSelection::new(&recognition, self.ocr_origin);
+                }
                 Err(error) => {
                     self.error = Some(error);
-                    self.show_ocr = false;
+                    self.close_ocr();
                 }
             }
         }
@@ -1590,6 +1852,7 @@ impl ScreenText {
                 return;
             }
             if self.tool != Tool::Move
+                || self.show_ocr
                 || self.show_text_settings
                 || self.drag.is_some()
                 || self.text_frame_drag.is_some()
@@ -1628,6 +1891,13 @@ impl ScreenText {
             }
         }
         if !ctx.wants_keyboard_input() {
+            if self.show_ocr {
+                let select_all =
+                    ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::A));
+                if select_all {
+                    self.ocr_selection.select_all();
+                }
+            }
             let (copy, save, delete, tool) = ctx.input(|i| {
                 (
                     i.events.iter().any(|e| matches!(e, egui::Event::Copy)),
@@ -1651,7 +1921,11 @@ impl ScreenText {
                 )
             });
             if copy {
-                self.copy(ctx, screen);
+                if self.show_ocr {
+                    self.copy_ocr_selection(ctx);
+                } else {
+                    self.copy(ctx, screen);
+                }
             }
             if save {
                 self.save(ctx, screen);
@@ -1702,6 +1976,183 @@ impl eframe::App for ScreenText {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ocr_app() -> (egui::Context, ScreenText) {
+        let ctx = egui::Context::default();
+        let capture = Capture {
+            image: RgbaImage::from_pixel(1040, 620, image::Rgba([255; 4])),
+            x: 0,
+            y: 0,
+        };
+        let mut app = ScreenText::create(
+            &ctx,
+            capture,
+            Fonts::load().unwrap(),
+            Vec::new(),
+            false,
+            NativeWindow(0),
+        );
+        app.selection = Some(Rect::from_min_max(
+            Pos2::new(300.0, 200.0),
+            Pos2::new(800.0, 450.0),
+        ));
+        app.show_ocr = true;
+        let line = |text: &[&str], y| ocr::Line {
+            text: text.join(" "),
+            words: text
+                .iter()
+                .enumerate()
+                .map(|(i, text)| ocr::Word {
+                    text: (*text).into(),
+                    bounds: [10.0 + i as f32 * 70.0, y, 55.0, 18.0],
+                })
+                .collect(),
+        };
+        let recognition = ocr::Recognition {
+            lines: vec![
+                line(&["Первый", "текст,"], 20.0),
+                line(&["second", "line!"], 60.0),
+            ],
+        };
+        app.ocr_text = recognition.text();
+        app.ocr_selection = TextSelection::new(&recognition, Pos2::new(300.0, 200.0));
+        (ctx, app)
+    }
+
+    #[test]
+    fn screenshot_text_selection_drags_across_rows_adjusts_handles_and_copies_text_only() {
+        let (ctx, mut app) = ocr_app();
+        let mut time = 0.0;
+        for _ in 0..4 {
+            frame(&mut app, &ctx, &mut time, Vec::new());
+        }
+        let crop = app.selection;
+        let before = app.document.snapshot();
+        let word = |index: usize| {
+            Pos2::new(
+                337.0 + (index % 2) as f32 * 70.0,
+                229.0 + (index / 2) as f32 * 40.0,
+            )
+        };
+        let hovered = frame_output(
+            &mut app,
+            &ctx,
+            &mut time,
+            vec![egui::Event::PointerMoved(word(0))],
+        );
+        assert_eq!(hovered.platform_output.cursor_icon, egui::CursorIcon::Text);
+        for (start, end) in [(0, 3), (3, 0)] {
+            drag_path(
+                &mut app,
+                &ctx,
+                &mut time,
+                &[word(start), word(1), word(end)],
+            );
+            assert_eq!(
+                app.ocr_selection.selected_text().as_deref(),
+                Some("Первый текст,\nsecond line!")
+            );
+        }
+        let left = app.ocr_handles(ctx.content_rect()).unwrap()[0];
+        drag_path(&mut app, &ctx, &mut time, &[left, word(1)]);
+        assert_eq!(
+            app.ocr_selection.selected_text().as_deref(),
+            Some("текст,\nsecond line!")
+        );
+        let right = app.ocr_handles(ctx.content_rect()).unwrap()[1];
+        drag_path(&mut app, &ctx, &mut time, &[right, word(2)]);
+        assert_eq!(
+            app.ocr_selection.selected_text().as_deref(),
+            Some("текст,\nsecond")
+        );
+        assert_eq!(app.selection, crop);
+        assert!(app.document.snapshot() == before);
+        assert!(app.document.undo.is_empty());
+        assert_eq!(
+            app.output(ctx.content_rect()).unwrap(),
+            RgbaImage::from_pixel(500, 250, image::Rgba([255; 4]))
+        );
+
+        click(&mut app, &ctx, &mut time, Pos2::new(600.0, 350.0));
+        assert!(app.ocr_selection.range().is_none());
+        let empty_copy = frame_output(&mut app, &ctx, &mut time, vec![egui::Event::Copy]);
+        assert!(
+            !empty_copy
+                .platform_output
+                .commands
+                .iter()
+                .any(|command| matches!(
+                    command,
+                    egui::OutputCommand::CopyImage(_) | egui::OutputCommand::CopyText(_)
+                ))
+        );
+        assert!(!app.finish_next_frame);
+
+        frame(
+            &mut app,
+            &ctx,
+            &mut time,
+            vec![egui::Event::Key {
+                key: egui::Key::A,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::CTRL,
+            }],
+        );
+        assert_eq!(app.ocr_selection.range(), Some(0..=3));
+        let copied = frame_output(&mut app, &ctx, &mut time, vec![egui::Event::Copy]);
+        assert!(copied.platform_output.commands.iter().any(|command| matches!(command, egui::OutputCommand::CopyText(text) if text == "Первый текст,\nsecond line!")));
+        assert!(
+            !copied
+                .platform_output
+                .commands
+                .iter()
+                .any(|command| matches!(command, egui::OutputCommand::CopyImage(_)))
+        );
+        assert!(app.finish_next_frame);
+    }
+
+    #[test]
+    fn leaving_ocr_preserves_the_crop_and_ignores_an_old_worker_result() {
+        let (ctx, mut app) = ocr_app();
+        let mut time = 0.0;
+        for _ in 0..4 {
+            frame(&mut app, &ctx, &mut time, Vec::new());
+        }
+        let crop = app.selection;
+        let request = app.ocr_request;
+        let escaped = frame_output(
+            &mut app,
+            &ctx,
+            &mut time,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(!app.show_ocr && app.tool == Tool::Move);
+        assert_eq!(app.selection, crop);
+        assert!(
+            !escaped
+                .viewport_output
+                .values()
+                .any(|output| output.commands.contains(&egui::ViewportCommand::Close))
+        );
+        app.sender
+            .send((request, Ok(ocr::Recognition::default())))
+            .unwrap();
+        frame(&mut app, &ctx, &mut time, Vec::new());
+        assert!(!app.show_ocr);
+        assert_eq!(app.ocr_text, "Первый текст,\nsecond line!");
+        assert!(app.ocr_selection.words.is_empty());
+        app.show_ocr = true;
+        app.select_tool(Tool::Pen);
+        assert!(!app.show_ocr && app.tool == Tool::Pen);
+    }
 
     fn frame(app: &mut ScreenText, ctx: &egui::Context, time: &mut f64, events: Vec<egui::Event>) {
         let _ = frame_output(app, ctx, time, events);

@@ -4,6 +4,7 @@ mod app;
 mod document;
 mod native;
 mod ocr;
+mod ocr_selection;
 mod overlay_layout;
 
 use anyhow::{Context, Result, bail};
@@ -49,6 +50,43 @@ fn smoke_check() -> Result<()> {
         if !result.to_lowercase().contains(expected) {
             bail!("OCR smoke check failed for {tag}")
         }
+        let small_image = TextNote {
+            text: sample.into(),
+            size: 14.0,
+            color: [0, 0, 0, 255],
+            background: Some([255; 4]),
+            ..Default::default()
+        }
+        .rasterize(&fonts);
+        let (width, height) = small_image.dimensions();
+        let recognized = std::thread::spawn(move || ocr::recognize_words(&small_image, tag))
+            .join()
+            .unwrap()?;
+        if height >= 40 || !recognized.text().to_lowercase().contains(expected) {
+            bail!("Small-crop OCR smoke check failed for {tag}")
+        }
+        let words: Vec<_> = recognized
+            .lines
+            .iter()
+            .flat_map(|line| &line.words)
+            .collect();
+        if words.is_empty()
+            || words.iter().any(|word| {
+                let [x, y, w, h] = word.bounds;
+                x < 0.0
+                    || y < 0.0
+                    || w <= 0.0
+                    || h <= 0.0
+                    || x + w > width as f32 + 0.01
+                    || y + h > height as f32 + 0.01
+            })
+        {
+            bail!("OCR word coordinates fall outside the source image for {tag}")
+        }
+        println!(
+            "Small-crop OCR {tag}: OK ({width} x {height}, {} words mapped to source coordinates)",
+            words.len()
+        );
     }
     let capture = native::capture_desktop().context("Desktop capture smoke check failed")?;
     if capture.image.width() == 0 || capture.image.height() == 0 {
