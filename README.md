@@ -1,5 +1,7 @@
 # FastShot
 
+[![Release Windows](https://github.com/spl33t/FastShot/actions/workflows/release.yml/badge.svg)](https://github.com/spl33t/FastShot/actions/workflows/release.yml)
+
 Утилита для скриншотов под Windows на Rust. Запускается в трее. **Ctrl+F12** включает выделение области и редактирование прямо поверх замороженного экрана.
 
 ## Запуск
@@ -79,11 +81,24 @@ cargo run -- --smoke-check
 cargo build --release --target-dir target\overlay
 ```
 
-Собранный файл: `target/overlay/release/fastshot.exe`. Подготовить portable-архив, уведомления о сторонних компонентах и SHA-256 можно командой `./tools/build-release.ps1`; файлы появятся в `artifacts/releases/0.2.0/`.
+Собранный файл: `target/overlay/release/fastshot.exe`. Скрипт `./tools/build-release.ps1` подготавливает portable-архив, уведомления о сторонних компонентах и SHA-256 в `artifacts/releases/<версия>/`; его использует workflow релиза.
 
 Smoke-проверка сохраняет учебный PNG в `artifacts/demo.png`, распознаёт известные русскую и английскую строки при наличии языковых компонентов и проверяет получение кадра рабочего стола без сохранения его содержимого.
 
 В режиме ожидания работает небольшой Win32-процесс с иконкой и обработчиком горячей клавиши. Интерфейс захвата создаётся по требованию и завершается после действия. Для Ctrl+F12 используется системная регистрация горячей клавиши, с резервным обработчиком только этого сочетания, поскольку Windows резервирует F12 для отладчика.
+
+## Релизы через GitHub Actions
+
+Сборку и публикацию выполняет [Release Windows](https://github.com/spl33t/FastShot/actions/workflows/release.yml) на `windows-2022` с Rust `1.99.1`. Workflow запускается после отправки тега версии, например `v0.3.0`. Версия в теге должна совпадать с `Cargo.toml`, а изменения должны быть описаны в соответствующем разделе `CHANGELOG.md`.
+
+```powershell
+git tag -a v0.3.0 -m "FastShot v0.3.0"
+git push origin main v0.3.0
+```
+
+Actions проверяет форматирование, Clippy и тесты, собирает portable exe, ZIP и контрольные суммы, сохраняет артефакты запуска и публикует GitHub Release. Файл `BUILD_INFO.json` и ссылка в описании релиза указывают исходный коммит, компилятор и запуск Actions. Проверки интерфейса и OCR на настоящем рабочем столе выполняются отдельно командой `tools/verify-tray.ps1 -UseKeyboard` и smoke-проверкой.
+
+Для пересборки существующего тега откройте Actions → Release Windows → Run workflow и укажите тег либо выполните `gh workflow run release.yml --ref main -f tag=v0.2.0`. Workflow берёт код приложения из указанного тега и заменяет файлы релиза облачной сборкой, сохраняя исходный тег.
 
 ## Код
 
