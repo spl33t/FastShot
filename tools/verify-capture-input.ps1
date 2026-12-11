@@ -1,0 +1,144 @@
+param([string]$Executable = (Join-Path $PSScriptRoot '..\target\debug\fastshot.exe'), [switch]$DefinitionsOnly)
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -TypeDefinition @'
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+public static class CaptureInputProbe {
+ public delegate bool Callback(IntPtr window,IntPtr parameter);
+ [DllImport("user32.dll")] public static extern bool EnumWindows(Callback callback,IntPtr parameter);
+ [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window,out uint process);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr window,StringBuilder text,int length);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern int GetClassNameW(IntPtr window,StringBuilder text,int length);
+ [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+ [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
+ [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr window,uint message,IntPtr wp,IntPtr lp);
+ [DllImport("user32.dll")] public static extern void keybd_event(byte key,byte scan,uint flags,UIntPtr extra);
+ [DllImport("user32.dll")] public static extern bool RegisterHotKey(IntPtr window,int id,uint modifiers,uint key);
+ [DllImport("user32.dll")] public static extern bool UnregisterHotKey(IntPtr window,int id);
+ public static void Key(byte key,bool down){keybd_event(key,0,down?0u:2u,UIntPtr.Zero);}
+ public static bool EscapeAvailable(){bool ok=RegisterHotKey(IntPtr.Zero,29001,0x4000,0x1b);if(ok)UnregisterHotKey(IntPtr.Zero,29001);return ok;}
+ public static uint Owner(IntPtr window){uint process;GetWindowThreadProcessId(window,out process);return process;}
+ public static string Class(IntPtr window){var text=new StringBuilder(256);GetClassNameW(window,text,256);return text.ToString();}
+ public static IntPtr Find(uint wanted){IntPtr found=IntPtr.Zero;EnumWindows((window,p)=>{if(Owner(window)==wanted){var text=new StringBuilder(256);GetWindowTextW(window,text,256);if(text.ToString()=="FastShot Overlay"){found=window;return false;}}return true;},IntPtr.Zero);return found;}
+}
+'@
+$captureInputExecutable = [IO.Path]::GetFullPath($Executable)
+$captureInputProcess = $null
+$captureInputWindow = [IntPtr]::Zero
+$captureInputForeign = $null
+
+function Send-CaptureInputKey([byte]$Key) {
+    [CaptureInputProbe]::Key($Key,$true)
+    [CaptureInputProbe]::Key($Key,$false)
+}
+function Wait-CaptureInput([scriptblock]$Condition,[string]$Failure) {
+    for ($captureInputAttempt=0; $captureInputAttempt -lt 100; $captureInputAttempt++) {
+        [Windows.Forms.Application]::DoEvents()
+        if (& $Condition) { return }
+        Start-Sleep -Milliseconds 50
+    }
+    throw $Failure
+}
+function Start-CaptureInput([string]$Argument) {
+    $script:captureInputProcess = Start-Process -FilePath $captureInputExecutable -ArgumentList $Argument -WindowStyle Hidden -PassThru
+    $script:captureInputWindow = [IntPtr]::Zero
+    Wait-CaptureInput {
+        if ($captureInputProcess.HasExited) { throw 'Capture exited before its window was ready' }
+        $script:captureInputWindow = [CaptureInputProbe]::Find($captureInputProcess.Id)
+        $captureInputWindow -ne [IntPtr]::Zero
+    } 'Capture window did not appear'
+    Start-Sleep -Milliseconds 150
+}
+function Assert-CaptureInputClosed {
+    Wait-CaptureInput { $captureInputProcess.HasExited } 'Escape did not close the capture'
+    if ($captureInputProcess.ExitCode -ne 0) { throw "Capture failed: $($captureInputProcess.ExitCode)" }
+    if (-not [CaptureInputProbe]::EscapeAvailable()) { throw 'Escape was not released after capture' }
+}
+
+if ($DefinitionsOnly) { return }
+
+try {
+    if (-not [CaptureInputProbe]::EscapeAvailable()) { throw 'Another capture or application already owns Escape' }
+    # Reproduce the reported shell-panel case without changing any system setting.
+    [CaptureInputProbe]::Key(0x5b,$true)
+    Send-CaptureInputKey 0x41
+    [CaptureInputProbe]::Key(0x5b,$false)
+    Start-Sleep -Milliseconds 500
+    Start-CaptureInput '--capture'
+    if ([CaptureInputProbe]::Class([CaptureInputProbe]::GetForegroundWindow()) -ne 'ControlCenterWindow') {
+        [CaptureInputProbe]::Key(0x5b,$true)
+        Send-CaptureInputKey 0x41
+        [CaptureInputProbe]::Key(0x5b,$false)
+        Start-Sleep -Milliseconds 300
+    }
+    Wait-CaptureInput { [CaptureInputProbe]::Class([CaptureInputProbe]::GetForegroundWindow()) -eq 'ControlCenterWindow' } 'System panel did not take focus'
+    "Foreground during shell test: $([CaptureInputProbe]::Class([CaptureInputProbe]::GetForegroundWindow()))"
+    Send-CaptureInputKey 0x1b
+    Assert-CaptureInputClosed
+    Write-Output 'Escape with the Windows system panel focused: OK'
+    Send-CaptureInputKey 0x1b # With no capture, Escape belongs to the shell again.
+
+    $captureInputForeign = New-Object Windows.Forms.Form
+    $captureInputForeign.Text = 'FastShot input test'
+    $captureInputForeign.Width = 360
+    $captureInputForeign.Height = 120
+    $captureInputForeign.Show()
+    Start-CaptureInput '--capture'
+    $captureInputForeign.Activate()
+    [Windows.Forms.Application]::DoEvents()
+    if ([CaptureInputProbe]::Owner([CaptureInputProbe]::GetForegroundWindow()) -eq $captureInputProcess.Id) { throw 'Foreign window did not take focus' }
+    Send-CaptureInputKey 0x1b
+    Assert-CaptureInputClosed
+    Write-Output 'Escape after focus moves to another process: OK'
+
+    Start-CaptureInput '--demo'
+    $captureInputForeign.Activate()
+    [Windows.Forms.Application]::DoEvents()
+    for ($captureInputRepeat=0; $captureInputRepeat -lt 4; $captureInputRepeat++) {
+        [CaptureInputProbe]::Key(0x1b,$true)
+        Start-Sleep -Milliseconds 120
+    }
+    if ($captureInputProcess.HasExited) { throw 'Holding Escape reset the tool and also closed capture' }
+    [CaptureInputProbe]::Key(0x1b,$false)
+    Start-Sleep -Milliseconds 100
+    Send-CaptureInputKey 0x1b
+    Assert-CaptureInputClosed
+    Write-Output 'One action while Escape is held; next physical press closes: OK'
+
+    Start-CaptureInput '--demo'
+    Send-CaptureInputKey 0x1b # Finish text editing and select Move.
+    Start-Sleep -Milliseconds 400
+    # A real click activates the overlay exactly as it does for a user.
+    & (Join-Path $PSScriptRoot 'ui-probe.ps1') -ProcessId $captureInputProcess.Id -Action Click -X 200 -Y 200
+    Wait-CaptureInput { [CaptureInputProbe]::GetForegroundWindow() -eq $captureInputWindow } 'Could not focus capture for the save-dialog test'
+    Start-Sleep -Milliseconds 150
+    [CaptureInputProbe]::Key(0x11,$true)
+    Start-Sleep -Milliseconds 100
+    Send-CaptureInputKey 0x53
+    Start-Sleep -Milliseconds 100
+    [CaptureInputProbe]::Key(0x11,$false)
+    Wait-CaptureInput {
+        $foreground = [CaptureInputProbe]::GetForegroundWindow()
+        $foreground -ne $captureInputWindow -and [CaptureInputProbe]::Owner($foreground) -eq $captureInputProcess.Id
+    } 'Save dialog did not open'
+    if (-not [CaptureInputProbe]::EscapeAvailable()) { throw 'Capture did not hand Escape to the native dialog' }
+    Send-CaptureInputKey 0x1b
+    Wait-CaptureInput { [CaptureInputProbe]::GetForegroundWindow() -eq $captureInputWindow } 'Escape did not cancel the save dialog'
+    if ($captureInputProcess.HasExited) { throw 'Cancelling the dialog closed capture too' }
+    Wait-CaptureInput { -not [CaptureInputProbe]::EscapeAvailable() } 'Capture did not reclaim Escape after the dialog'
+    Send-CaptureInputKey 0x1b
+    Assert-CaptureInputClosed
+    Write-Output 'Native save dialog owns Escape, then capture reclaims and releases it: OK'
+}
+finally {
+    [CaptureInputProbe]::Key(0x1b,$false)
+    [CaptureInputProbe]::Key(0x11,$false)
+    [CaptureInputProbe]::Key(0x5b,$false)
+    if ($captureInputForeign) { $captureInputForeign.Close(); $captureInputForeign.Dispose() }
+    if ($captureInputWindow -ne [IntPtr]::Zero) { [void][CaptureInputProbe]::PostMessageW($captureInputWindow,0x10,[IntPtr]::Zero,[IntPtr]::Zero) }
+    if ($captureInputProcess -and -not $captureInputProcess.HasExited) {
+        if (-not $captureInputProcess.WaitForExit(2000)) { $captureInputProcess.Kill() }
+    }
+}

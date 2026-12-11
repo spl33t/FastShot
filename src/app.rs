@@ -1,4 +1,5 @@
 use crate::{
+    capture_input::CaptureInput,
     document::{Alignment, Document, Fonts, Mark, MarkKind, TextNote},
     native::{self, Capture, NativeWindow},
     ocr,
@@ -280,6 +281,7 @@ pub struct ScreenText {
     sender: mpsc::Sender<OcrReply>,
     receiver: mpsc::Receiver<OcrReply>,
     window: NativeWindow,
+    capture_input: Option<CaptureInput>,
     finish_next_frame: bool,
     error: Option<String>,
     demo: bool,
@@ -307,6 +309,7 @@ impl ScreenText {
         fonts: Fonts,
         languages: Vec<ocr::OcrLanguage>,
         demo: bool,
+        capture_input: CaptureInput,
     ) -> Self {
         let ctx = &cc.egui_ctx;
         let handle = match cc.window_handle().expect("Overlay window").as_raw() {
@@ -320,7 +323,9 @@ impl ScreenText {
             capture.image.width() as i32,
             capture.image.height() as i32,
         );
-        let app = Self::create(ctx, capture, fonts, languages, demo, window);
+        let mut app = Self::create(ctx, capture, fonts, languages, demo, window);
+        capture_input.attach(ctx);
+        app.capture_input = Some(capture_input);
         native::configure_overlay(window, geometry.0, geometry.1, geometry.2, geometry.3);
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -403,6 +408,7 @@ impl ScreenText {
             sender,
             receiver,
             window,
+            capture_input: None,
             finish_next_frame: false,
             error: None,
             demo,
@@ -463,12 +469,25 @@ impl ScreenText {
         let Some(image) = self.output(screen) else {
             return;
         };
-        if let Some(path) = rfd::FileDialog::new()
+        let suspended = match self
+            .capture_input
+            .as_ref()
+            .map(CaptureInput::suspend)
+            .transpose()
+        {
+            Ok(suspended) => suspended,
+            Err(error) => {
+                self.error = Some(format!("Не удалось передать ввод диалогу: {error}"));
+                return;
+            }
+        };
+        let path = rfd::FileDialog::new()
             .set_parent(&self.window)
             .add_filter("PNG", &["png"])
             .set_file_name("screenshot.png")
-            .save_file()
-        {
+            .save_file();
+        drop(suspended);
+        if let Some(path) = path {
             match image.save_with_format(path.with_extension("png"), image::ImageFormat::Png) {
                 Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                 Err(error) => self.error = Some(format!("Не удалось сохранить: {error}")),
@@ -1852,8 +1871,8 @@ impl ScreenText {
                 }
             }
         }
-        let escape = ctx.input_mut(|input| {
-            let mut pressed = false;
+        let local_escapes = ctx.input_mut(|input| {
+            let mut pressed = 0;
             input.events.retain(|event| {
                 if let egui::Event::Key {
                     key: egui::Key::Escape,
@@ -1863,7 +1882,7 @@ impl ScreenText {
                 } = event
                 {
                     // Holding Escape must not close the capture after resetting a tool.
-                    pressed |= *down && !*repeat;
+                    pressed += usize::from(*down && !*repeat);
                     false
                 } else {
                     true
@@ -1871,7 +1890,17 @@ impl ScreenText {
             });
             pressed
         });
-        if escape {
+        // Native sessions have one authoritative source, independent of focus.
+        // Ignore local copies so a physical press cannot reset and then close.
+        let escapes = if let Some(input) = &self.capture_input {
+            if let Some(error) = input.take_error() {
+                self.error = Some(error);
+            }
+            input.take_escapes()
+        } else {
+            local_escapes
+        };
+        for _ in 0..escapes {
             // Before the crop is committed there is no editor to return to.
             // Cancel capture immediately, including an unfinished selection drag.
             if self.selection.is_none() || matches!(self.drag, Some(Drag::Select(_))) {
@@ -2961,6 +2990,84 @@ mod tests {
             );
             assert!(app.document.notes.is_empty() && app.document.marks.is_empty());
         }
+    }
+
+    #[test]
+    fn native_escape_is_focus_independent_and_local_events_cannot_double_trigger_it() {
+        let (ctx, mut app) = ocr_app();
+        app.select_tool(Tool::Pen);
+        let input = CaptureInput::simulated();
+        input.attach(&ctx);
+        app.capture_input = Some(input);
+        let run = |app: &mut ScreenText, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1040.0, 620.0))),
+                    focused: false,
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.ui(ctx),
+            )
+        };
+        let closes = |output: &egui::FullOutput| {
+            output
+                .viewport_output
+                .values()
+                .any(|viewport| viewport.commands.contains(&egui::ViewportCommand::Close))
+        };
+        app.capture_input.as_ref().unwrap().press_escape();
+        let output = run(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(app.tool == Tool::Move);
+        assert!(
+            !closes(&output),
+            "Native and local copies of one key must perform one action"
+        );
+        let output = run(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(!closes(&output));
+        app.capture_input.as_ref().unwrap().press_escape();
+        assert!(
+            closes(&run(&mut app, Vec::new())),
+            "Native Escape must close capture without any focused-window event"
+        );
+    }
+
+    #[test]
+    fn queued_native_escapes_are_not_lost_before_the_first_ui_frame() {
+        let (ctx, mut app) = ocr_app();
+        app.select_tool(Tool::Pen);
+        let input = CaptureInput::simulated();
+        input.press_escape();
+        input.press_escape();
+        input.attach(&ctx);
+        app.capture_input = Some(input);
+        let mut time = 0.0;
+        let output = frame_output(&mut app, &ctx, &mut time, Vec::new());
+        assert!(app.tool == Tool::Move);
+        assert!(
+            output
+                .viewport_output
+                .values()
+                .any(|viewport| viewport.commands.contains(&egui::ViewportCommand::Close))
+        );
     }
 
     #[test]

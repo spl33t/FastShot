@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod capture_input;
 mod document;
 mod native;
 mod ocr;
@@ -112,6 +113,8 @@ fn run() -> Result<()> {
     if arguments.iter().any(|argument| argument == "--smoke-check") {
         return smoke_check();
     }
+    // Reserve Escape before capturing the desktop or initializing the UI.
+    let capture_input = capture_input::CaptureInput::new()?;
     // Freeze the desktop before creating any overlay windows.
     let mut capture = native::capture_desktop()?;
     let fonts = Fonts::load()?;
@@ -122,6 +125,9 @@ fn run() -> Result<()> {
         .join()
         .unwrap()
         .unwrap_or_default();
+    if capture_input.take_escapes() > 0 {
+        return Ok(());
+    }
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([64.0, 64.0])
@@ -137,7 +143,12 @@ fn run() -> Result<()> {
         options,
         Box::new(move |cc| {
             Ok(Box::new(app::ScreenText::new(
-                cc, capture, fonts, languages, demo,
+                cc,
+                capture,
+                fonts,
+                languages,
+                demo,
+                capture_input,
             )))
         }),
     )
