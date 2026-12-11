@@ -143,6 +143,10 @@ impl CaptureInput {
     }
 
     fn enable(&self, enabled: bool) -> Result<()> {
+        #[cfg(test)]
+        if self.worker.is_none() {
+            return Ok(());
+        }
         let (reply, result) = mpsc::channel();
         self.sender
             .send(Control::Enable(enabled, reply))
@@ -160,6 +164,11 @@ impl CaptureInput {
     pub fn suspend(&self) -> Result<SuspendedInput<'_>> {
         self.enable(false)?;
         Ok(SuspendedInput(self))
+    }
+
+    /// In live Move mode the application underneath owns Escape as well as the mouse.
+    pub fn set_escape_enabled(&self, enabled: bool) -> Result<()> {
+        self.enable(enabled)
     }
 
     #[cfg(test)]

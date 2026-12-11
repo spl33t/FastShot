@@ -308,9 +308,9 @@ pub struct Mark {
 }
 
 impl Mark {
-    pub fn rasterize(&self) -> (RgbaImage, [f32; 2]) {
+    pub(crate) fn raster_bounds(&self) -> ([f32; 2], [u32; 2]) {
         if self.points.is_empty() {
-            return (RgbaImage::new(1, 1), [0.0; 2]);
+            return ([0.0; 2], [1, 1]);
         }
         let padding = self.width.max(18.0) * 2.0;
         let min_x = self
@@ -341,10 +341,21 @@ impl Mark {
             .fold(f32::NEG_INFINITY, f32::max)
             .ceil()
             + padding;
-        let mut raster = RgbaImage::new(
-            (max_x - min_x).clamp(1.0, 16384.0) as u32,
-            (max_y - min_y).clamp(1.0, 16384.0) as u32,
-        );
+        (
+            [min_x, min_y],
+            [
+                (max_x - min_x).clamp(1.0, 16384.0) as u32,
+                (max_y - min_y).clamp(1.0, 16384.0) as u32,
+            ],
+        )
+    }
+
+    pub fn rasterize(&self) -> (RgbaImage, [f32; 2]) {
+        let ([min_x, min_y], [width, height]) = self.raster_bounds();
+        let mut raster = RgbaImage::new(width, height);
+        if self.points.is_empty() {
+            return (raster, [min_x, min_y]);
+        }
         let points: Vec<_> = self
             .points
             .iter()
@@ -397,7 +408,7 @@ impl Mark {
     }
 }
 
-fn draw_segment(
+pub(crate) fn draw_segment(
     image: &mut RgbaImage,
     a: [f32; 2],
     b: [f32; 2],
@@ -414,11 +425,29 @@ fn draw_segment(
     let bottom = (a[1].max(b[1]) + radius + 1.0)
         .ceil()
         .min(image.height() as f32) as u32;
+    if left >= right || top >= bottom {
+        return;
+    }
     let dx = b[0] - a[0];
     let dy = b[1] - a[1];
     let length2 = dx * dx + dy * dy;
     for y in top..bottom {
-        for x in left..right {
+        // Only visit the narrow strip around a diagonal, not its whole bounding box.
+        // Use a conservative vertical band; the original distance test still decides coverage.
+        let (row_left, row_right) = if dy.abs() > 0.00001 {
+            let band = radius + 1.0;
+            let first = ((y as f32 + 0.5 - band - a[1]) / dy).clamp(0.0, 1.0);
+            let last = ((y as f32 + 0.5 + band - a[1]) / dy).clamp(0.0, 1.0);
+            let x1 = a[0] + first * dx;
+            let x2 = a[0] + last * dx;
+            (
+                ((x1.min(x2) - band).floor().max(left as f32) as u32).min(right),
+                ((x1.max(x2) + band).ceil().min(right as f32) as u32).max(left),
+            )
+        } else {
+            (left, right)
+        };
+        for x in row_left..row_right {
             let px = x as f32 + 0.5;
             let py = y as f32 + 0.5;
             let t = if length2 > 0.0 {
@@ -462,6 +491,22 @@ impl Document {
             notes: self
                 .notes
                 .iter()
+                .filter(|note| !note.is_empty())
+                .cloned()
+                .collect(),
+            marks: self.marks.clone(),
+        }
+    }
+
+    /// Build an undo entry only after a note edit occurs. Unchanged editor
+    /// frames need not clone every existing stroke to compare two snapshots.
+    pub fn snapshot_with_note(&self, index: usize, previous: &TextNote) -> Snapshot {
+        Snapshot {
+            notes: self
+                .notes
+                .iter()
+                .enumerate()
+                .map(|(position, note)| if position == index { previous } else { note })
                 .filter(|note| !note.is_empty())
                 .cloned()
                 .collect(),
@@ -566,6 +611,91 @@ pub fn demo_image(fonts: &Fonts) -> RgbaImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_segment_scan_matches_the_full_distance_reference_pixel_for_pixel() {
+        for (a, b) in [
+            ([-12.3, 3.2], [91.75, 76.5]),
+            ([91.75, 76.5], [-12.3, 3.2]),
+            ([50.0, 2.0], [50.0, 77.0]),
+            ([2.0, 40.0], [98.0, 40.0]),
+            ([12.25, 39.5], [93.5, 39.500005]),
+            ([20.0, 70.0], [80.0, 4.0]),
+            ([31.5, 31.5], [31.5, 31.5]),
+            ([120.0, 50.0], [180.0, 60.0]),
+            ([-80.0, -20.0], [-30.0, 0.0]),
+        ] {
+            for width in [1.0, 3.0, 18.5, 40.0] {
+                for merge in [false, true] {
+                    let color = [244, 37, 48, if merge { 75 } else { 255 }];
+                    let mut actual = RgbaImage::from_pixel(100, 80, Rgba([10, 30, 50, 40]));
+                    let mut expected = actual.clone();
+                    draw_segment(&mut actual, a, b, width, color, merge);
+                    let dx = b[0] - a[0];
+                    let dy = b[1] - a[1];
+                    let length2 = dx * dx + dy * dy;
+                    for (x, y, pixel) in expected.enumerate_pixels_mut() {
+                        let px = x as f32 + 0.5;
+                        let py = y as f32 + 0.5;
+                        let t = if length2 > 0.0 {
+                            (((px - a[0]) * dx + (py - a[1]) * dy) / length2).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let distance =
+                            ((px - a[0] - t * dx).powi(2) + (py - a[1] - t * dy).powi(2)).sqrt();
+                        let coverage = (width * 0.5 + 0.5 - distance).clamp(0.0, 1.0);
+                        if coverage > 0.0 {
+                            if merge {
+                                let alpha = (color[3] as f32 * coverage).round() as u8;
+                                if alpha > pixel[3] {
+                                    *pixel = Rgba([color[0], color[1], color[2], alpha]);
+                                }
+                            } else {
+                                blend(pixel, color, coverage);
+                            }
+                        }
+                    }
+                    assert_eq!(
+                        actual, expected,
+                        "Segment {a:?} -> {b:?}, width {width}, marker {merge}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn note_undo_snapshot_preserves_strokes_and_filters_drafts_without_shifting_note_indices() {
+        let mut document = Document::new(RgbaImage::new(20, 20));
+        document.notes = vec![
+            TextNote {
+                text: String::new(),
+                ..Default::default()
+            },
+            TextNote::default(),
+            TextNote {
+                text: "Last note".into(),
+                ..Default::default()
+            },
+        ];
+        document.marks.push(Mark {
+            kind: MarkKind::Pen,
+            points: vec![[2.0, 3.0], [8.0, 9.0]],
+            width: 3.0,
+            color: [255, 0, 0, 255],
+        });
+        let before = document.snapshot();
+        let previous = document.notes[2].clone();
+        document.notes[2].text = "Changed".into();
+        assert!(document.snapshot_with_note(2, &previous) == before);
+        let draft = document.notes[0].clone();
+        document.notes[0].text = "First character".into();
+        let undo = document.snapshot_with_note(0, &draft);
+        assert_eq!(undo.notes.len(), 2);
+        assert!(undo.notes[0] == document.notes[1] && undo.notes[1] == document.notes[2]);
+        assert!(undo.marks == document.marks);
+    }
 
     #[test]
     fn transparent_text_export_is_clipped_and_does_not_change_the_source() {

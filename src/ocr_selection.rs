@@ -102,16 +102,30 @@ impl TextSelection {
             .filter(|(_, word)| word.bounds.expand(2.0).contains(point))
             .min_by(|(_, a), (_, b)| {
                 a.bounds
-                    .center()
-                    .distance_sq(point)
-                    .total_cmp(&b.bounds.center().distance_sq(point))
+                    .distance_sq_to_pos(point)
+                    .total_cmp(&b.bounds.distance_sq_to_pos(point))
+                    .then_with(|| {
+                        (a.bounds.center().y - point.y)
+                            .abs()
+                            .total_cmp(&(b.bounds.center().y - point.y).abs())
+                    })
+                    .then_with(|| {
+                        (a.bounds.center().x - point.x)
+                            .abs()
+                            .total_cmp(&(b.bounds.center().x - point.x).abs())
+                    })
             })
             .map(|(index, _)| index)
     }
 
     pub fn nearest_word(&self, point: Pos2) -> Option<usize> {
-        // Prefer the nearest text row before horizontal distance. A pointer in
-        // the margin should reach the first/last word of that row, not another row.
+        // A word hit is more precise than a line's union: a tall glyph or an
+        // OCR box elsewhere on the preceding line can overlap this line in y.
+        if let Some(word) = self.word_at(point) {
+            return Some(word);
+        }
+        // Outside words, prefer the nearest row before horizontal distance.
+        // A pointer in the margin should reach this row's first/last word.
         let mut rows: Vec<(usize, Rect)> = Vec::new();
         for word in &self.words {
             if let Some((line, bounds)) = rows.last_mut()
@@ -127,7 +141,11 @@ impl TextSelection {
             .min_by(|(_, a), (_, b)| {
                 let distance =
                     |bounds: Rect| (point.y - point.y.clamp(bounds.top(), bounds.bottom())).abs();
-                distance(*a).total_cmp(&distance(*b))
+                distance(*a).total_cmp(&distance(*b)).then_with(|| {
+                    (a.center().y - point.y)
+                        .abs()
+                        .total_cmp(&(b.center().y - point.y).abs())
+                })
             })?
             .0;
         self.words
@@ -230,6 +248,75 @@ mod tests {
         empty.select(0, false);
         assert!(empty.nearest_word(Pos2::ZERO).is_none());
         assert!(empty.range().is_none());
+    }
+
+    #[test]
+    fn horizontal_drag_does_not_jump_to_a_tall_overlapping_row_above() {
+        let recognition = ocr::Recognition {
+            lines: vec![
+                ocr::Line {
+                    text: "Заголовок".into(),
+                    words: vec![ocr::Word {
+                        text: "Заголовок".into(),
+                        bounds: [280.0, 0.0, 100.0, 70.0],
+                    }],
+                },
+                ocr::Line {
+                    text: "первая строка".into(),
+                    words: vec![
+                        ocr::Word {
+                            text: "первая".into(),
+                            bounds: [0.0, 40.0, 50.0, 12.0],
+                        },
+                        ocr::Word {
+                            text: "строка".into(),
+                            bounds: [65.0, 40.0, 55.0, 12.0],
+                        },
+                    ],
+                },
+            ],
+        };
+        let mut selection = TextSelection::new(&recognition, Pos2::new(100.0, 50.0));
+        let first = selection.word_at(Pos2::new(110.0, 96.0)).unwrap();
+        assert_eq!(first, 1);
+        selection.select(first, false);
+        let second = Pos2::new(175.0, 96.0);
+        assert_eq!(selection.word_at(second), Some(2));
+        assert_eq!(
+            selection.nearest_word(second),
+            Some(2),
+            "The word under the pointer must win over the row above"
+        );
+        selection.select(selection.nearest_word(second).unwrap(), true);
+        assert_eq!(selection.selected_text().as_deref(), Some("первая строка"));
+        assert_eq!(selection.nearest_word(Pos2::new(155.0, 96.0)), Some(1));
+        assert_eq!(selection.nearest_word(Pos2::new(500.0, 96.0)), Some(2));
+    }
+
+    #[test]
+    fn clicking_a_long_word_is_not_stolen_by_the_short_word_above_its_edge() {
+        let selection = TextSelection::new(
+            &ocr::Recognition {
+                lines: vec![
+                    ocr::Line {
+                        text: "a".into(),
+                        words: vec![ocr::Word {
+                            text: "a".into(),
+                            bounds: [0.0, 0.0, 8.0, 12.0],
+                        }],
+                    },
+                    ocr::Line {
+                        text: "длинноеслово".into(),
+                        words: vec![ocr::Word {
+                            text: "длинноеслово".into(),
+                            bounds: [0.0, 13.0, 120.0, 12.0],
+                        }],
+                    },
+                ],
+            },
+            Pos2::ZERO,
+        );
+        assert_eq!(selection.word_at(Pos2::new(5.0, 13.5)), Some(1));
     }
 
     #[test]

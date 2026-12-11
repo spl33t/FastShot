@@ -47,13 +47,24 @@ Escape in the editor: switch to Move; press again to close capture.
 
 OCR runs locally through Windows.Media.Ocr and requires the appropriate
 Windows OCR language component. Russian and English were tested.
+The OCR button also reads QR codes locally, without Windows OCR languages.
+Select a code on the screenshot or in the panel. Ctrl+C copies its contents.
+HTTP/HTTPS links open only with the explicit Open link button.
 No screenshots are uploaded to a remote service.
+
+Right-click the tray icon -> Settings for a native Windows preferences window.
+General: start with Windows, screenshot folder, autosave and its timing.
+Hotkeys: customize capture and editor shortcuts. Ctrl+O opens OCR/QR by default.
+Pen and highlighter show a brush outline matching the actual stroke thickness.
+Draw on screen in the tray menu starts live annotation mode (also --detach).
+The Detach button switches between a frozen screenshot and the live desktop.
+In live mode the first tool controls underlying windows; choose a brush to draw.
+Saving captures the current desktop without the floating toolbar.
 
 Current limitations:
 - Screenshot and annotation state is not persisted between captures.
 - PNG files contain flattened layers; editable projects are not saved.
 - Mixed-DPI monitors, HDR and protected windows need further testing.
-- Automatic startup with Windows is not configured.
 
 See README.md and CHANGELOG.md in the repository for detailed instructions.
 See THIRD_PARTY_NOTICES.txt for dependency and bundled-font notices.

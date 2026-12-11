@@ -1,10 +1,19 @@
-param([string]$Executable = (Join-Path $PSScriptRoot '..\target\overlay\release\fastshot.exe'), [switch]$UseKeyboard, [int]$ExistingTrayProcessId = 0)
+﻿param([string]$Executable = (Join-Path $PSScriptRoot '..\target\overlay\release\fastshot.exe'), [switch]$UseKeyboard, [int]$ExistingTrayProcessId = 0)
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'interactive-test-gate.ps1')
 Add-Type -TypeDefinition @'
 using System;
 using System.Text;
 using System.Runtime.InteropServices;
 public static class TrayProbe {
+ public static Action InputGuard;
+ public static Func<bool,IDisposable> InputPermit;
+ public static Action<int,bool> KeyStateChanged;
+ public static Action<uint> MouseStateChanged;
+ public static Func<int,bool> AllowKeyRelease;
+ public static Func<uint,uint> FilterMouseRelease;
+ private static void CheckInput(){if(InputGuard==null)throw new InvalidOperationException("Interactive input guard is not connected");InputGuard();}
+
  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left,Top,Right,Bottom; }
  [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X,Y; }
  public delegate bool Callback(IntPtr window, IntPtr parameter);
@@ -16,7 +25,7 @@ public static class TrayProbe {
  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
  [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr window,uint message,IntPtr wp,IntPtr lp);
  [DllImport("user32.dll")] public static extern IntPtr GetWindowLongPtrW(IntPtr window,int index);
- [DllImport("user32.dll")] public static extern void keybd_event(byte key,byte scan,uint flags,UIntPtr extra);
+ [DllImport("user32.dll",EntryPoint="keybd_event")] private static extern void Nativekeybd_event(byte key,byte scan,uint flags,UIntPtr extra); public static void keybd_event(byte key,byte scan,uint flags,UIntPtr extra){using(var permit=InputPermit((flags&2)!=0)){bool pressed=(flags&2)==0;if(pressed)CheckInput();if(pressed||AllowKeyRelease(key))Nativekeybd_event(key,scan,flags,new UIntPtr(0x46535431u));KeyStateChanged(key,pressed);}}
  [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr window,out RECT rect);
  [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr window,out RECT rect);
@@ -40,14 +49,26 @@ $ownsTray = $ExistingTrayProcessId -eq 0
 $trayProcess = $null
 $trayWindow = [IntPtr]::Zero
 $captureProcess = $null
+$taskInteractiveSession = New-InteractiveTestSession
+Connect-InteractiveInputGuard $taskInteractiveSession ([TrayProbe])
 try {
+Invoke-InteractiveScenario $taskInteractiveSession 'Трей: запуск и два последовательных захвата' 'Тест проверит единственный экземпляр, два захвата экрана и возврат в трей.' {
+    $trayOldConfig=$env:FASTSHOT_CONFIG_DIR
     if ($ownsTray) {
-        $trayProcess = Start-Process -FilePath ([IO.Path]::GetFullPath($Executable)) -WindowStyle Hidden -PassThru
+        $env:FASTSHOT_CONFIG_DIR=Join-Path $PSScriptRoot ('..\artifacts\tray-verification\'+[Guid]::NewGuid().ToString('N'))
+        [void][IO.Directory]::CreateDirectory($env:FASTSHOT_CONFIG_DIR)
+        [IO.File]::WriteAllText((Join-Path $env:FASTSHOT_CONFIG_DIR 'settings.json'),'{"hotkeys":{"capture":{"key":119,"control":true,"alt":true,"shift":false}}}')
+    }
+    $trayProcess=$null; $captureProcess=$null; $trayWindow=[IntPtr]::Zero
+    try {
+    if ($ownsTray) {
+        $trayProcess = Start-InteractiveProcess -Session $taskInteractiveSession -FilePath ([IO.Path]::GetFullPath($Executable)) -WindowStyle Hidden -PassThru
     } else {
         $trayProcess = Get-Process -Id $ExistingTrayProcessId
         if (Get-CimInstance Win32_Process -Filter "ParentProcessId = $ExistingTrayProcessId" | Where-Object { $_.Name -ieq 'FastShot.exe' }) { throw 'Do not interrupt an existing capture' }
     }
     for ($probeAttempt=0; $probeAttempt -lt 100; $probeAttempt++) {
+        $taskInteractiveSession.RequireActive()
         $trayWindow = [TrayProbe]::Find($trayProcess.Id,'ScreenTextTrayHost',$true)
         if ($trayWindow -ne [IntPtr]::Zero) { break }
         if ($trayProcess.HasExited) { throw 'Test instance exited; another tray instance may already be running.' }
@@ -56,7 +77,7 @@ try {
     if ($trayWindow -eq [IntPtr]::Zero) { throw 'Tray host was not created' }
     if ([TrayProbe]::VisibleCount($trayProcess.Id) -ne 0) { throw 'Tray startup opened a visible window' }
     Write-Output 'Tray-only startup: OK'
-    $duplicateProcess = Start-Process -FilePath ([IO.Path]::GetFullPath($Executable)) -WindowStyle Hidden -PassThru
+    $duplicateProcess = Start-InteractiveProcess -Session $taskInteractiveSession -FilePath ([IO.Path]::GetFullPath($Executable)) -WindowStyle Hidden -PassThru
     if (-not $duplicateProcess.WaitForExit(3000) -or $duplicateProcess.ExitCode -ne 0) { throw 'Duplicate-instance check failed' }
     if ([TrayProbe]::VisibleCount($trayProcess.Id) -ne 0) { throw 'Duplicate launch opened a window' }
     Write-Output 'Single instance without a startup window: OK'
@@ -64,24 +85,28 @@ try {
         # Exercise the same native message handler as the registered Ctrl+F12.
         if ($UseKeyboard -and $captureNumber -eq 1) {
             [TrayProbe]::keybd_event(0x11,0,0,[UIntPtr]::Zero)
+            if ($ownsTray) { [TrayProbe]::keybd_event(0x12,0,0,[UIntPtr]::Zero) }
             Start-Sleep -Milliseconds 50
-            [TrayProbe]::keybd_event(0x7b,0,0,[UIntPtr]::Zero)
-            [TrayProbe]::keybd_event(0x7b,0,2,[UIntPtr]::Zero)
+            $trayCaptureKey=if($ownsTray){119}else{123}
+            [TrayProbe]::keybd_event($trayCaptureKey,0,0,[UIntPtr]::Zero)
+            [TrayProbe]::keybd_event($trayCaptureKey,0,2,[UIntPtr]::Zero)
             Start-Sleep -Milliseconds 50
+            if ($ownsTray) { [TrayProbe]::keybd_event(0x12,0,2,[UIntPtr]::Zero) }
             [TrayProbe]::keybd_event(0x11,0,2,[UIntPtr]::Zero)
         } else { [void][TrayProbe]::PostMessageW($trayWindow,0x312,[IntPtr]1,[IntPtr]0) }
         $captureWindow = [IntPtr]::Zero
         for ($probeAttempt=0; $probeAttempt -lt 150; $probeAttempt++) {
+            $taskInteractiveSession.RequireActive()
             $child = Get-CimInstance Win32_Process -Filter "ParentProcessId = $($trayProcess.Id)" | Select-Object -First 1
             if ($child) {
                 $captureProcess = Get-Process -Id $child.ProcessId -ErrorAction SilentlyContinue
-                if ($captureProcess) { $captureWindow = [TrayProbe]::Find($captureProcess.Id,'FastShot',$false) }
+                if ($captureProcess) { $taskInteractiveSession.RegisterProcess($captureProcess); $captureWindow = [TrayProbe]::Find($captureProcess.Id,'FastShot',$false) }
             }
             if ($captureWindow -ne [IntPtr]::Zero -and [TrayProbe]::Presented($captureWindow)) { break }
             Start-Sleep -Milliseconds 50
         }
         if ($captureWindow -eq [IntPtr]::Zero) { throw 'Capture overlay did not appear' }
-        if ($UseKeyboard -and $captureNumber -eq 1) { Write-Output 'Actual Ctrl+F12 keyboard shortcut: OK' }
+        if ($UseKeyboard -and $captureNumber -eq 1) { Write-Output 'Actual configured capture shortcut (Ctrl+Alt+F8 in isolated test configuration): OK' }
         $owner = [TrayProbe]::GetWindow($captureWindow,4)
         if (-not [TrayProbe]::Borderless($captureWindow) -or $owner -eq [IntPtr]::Zero -or [TrayProbe]::IsWindowVisible($owner)) { throw 'Overlay has visible decorations or no hidden shell owner' }
         $retainedCaptureHandle = $captureProcess.Handle
@@ -104,9 +129,13 @@ try {
         if (-not $trayProcess.WaitForExit(5000) -or $trayProcess.ExitCode -ne 0) { throw 'Tray did not exit cleanly' }
         Write-Output 'Tray exit and cleanup: OK'
     } else { Write-Output 'Existing tray remains running: OK' }
-}
-finally {
+    }
+    finally {
     if ($ownsTray -and $trayWindow -ne [IntPtr]::Zero) { [void][TrayProbe]::PostMessageW($trayWindow,0x10,[IntPtr]0,[IntPtr]0) }
     if ($ownsTray -and $trayProcess -and -not $trayProcess.HasExited) { if (-not $trayProcess.WaitForExit(1500)) { $trayProcess.Kill() } }
     if ($captureProcess -and -not $captureProcess.HasExited) { $captureProcess.Kill() }
+    $env:FASTSHOT_CONFIG_DIR=$trayOldConfig
+    }
 }
+}
+finally { $taskInteractiveSession.Dispose(); Save-InteractiveTestReport $taskInteractiveSession }

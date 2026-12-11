@@ -1,13 +1,21 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod brush_cursor;
 mod capture_input;
+mod clipboard;
+mod copy_notification;
 mod document;
 mod native;
 mod ocr;
 mod ocr_selection;
 mod overlay_layout;
 mod overlay_window;
+mod qr;
+mod settings;
+mod settings_window;
+mod stroke_preview;
+mod translation;
 
 use anyhow::{Context, Result, bail};
 use document::{Document, Fonts, TextNote};
@@ -104,11 +112,39 @@ fn smoke_check() -> Result<()> {
 
 fn run() -> Result<()> {
     let arguments: Vec<_> = std::env::args().skip(1).collect();
+    if arguments
+        .iter()
+        .any(|argument| argument == "--translation-smoke-check")
+    {
+        for (text, target) in [("Hello world", "ru"), ("Привет, мир", "en")] {
+            let result = translation::translate(&translation::Input {
+                text: text.into(),
+                target,
+            })?;
+            if result.trim().is_empty() || result == text {
+                bail!("No translation returned");
+            }
+            println!("Google Translate ({target}): {result}");
+        }
+        return Ok(());
+    }
     let demo = arguments.iter().any(|argument| argument == "--demo");
     let capture_mode = arguments.iter().any(|argument| argument == "--capture");
+    let detach = arguments.iter().any(|argument| argument == "--detach");
     let smoke = arguments.iter().any(|argument| argument == "--smoke-check");
-    if !demo && !capture_mode && !smoke {
-        return native::run_tray();
+    if arguments.iter().any(|argument| argument == "--settings") {
+        return settings_window::run();
+    }
+    let settings = settings::Settings::load()?;
+    settings.validate()?;
+    if arguments
+        .iter()
+        .any(|argument| argument == "--quick-capture")
+    {
+        return native::quick_capture(&settings);
+    }
+    if !demo && !capture_mode && !detach && !smoke {
+        return native::run_tray(settings);
     }
     let _ocr_runtime = ocr::Runtime::new()?;
     if arguments.iter().any(|argument| argument == "--smoke-check") {
@@ -117,7 +153,7 @@ fn run() -> Result<()> {
     // Reserve Escape before capturing the desktop or initializing the UI.
     let capture_input = capture_input::CaptureInput::new()?;
     // Freeze the desktop before creating any overlay windows.
-    let mut capture = native::capture_desktop()?;
+    let mut capture = native::capture_desktop_with_cursor(settings.include_cursor && !demo)?;
     let fonts = Fonts::load()?;
     if demo {
         capture.image = document::demo_image(&fonts);
@@ -157,7 +193,12 @@ fn run() -> Result<()> {
 
 fn main() {
     if let Err(error) = run() {
-        if std::env::args().any(|argument| argument == "--smoke-check") {
+        if std::env::args().any(|argument| {
+            matches!(
+                argument.as_str(),
+                "--smoke-check" | "--translation-smoke-check"
+            )
+        }) {
             eprintln!("{error:#}");
         } else {
             native::show_error(&format!("{error:#}"));

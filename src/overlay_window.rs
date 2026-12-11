@@ -1,20 +1,21 @@
 use crate::native::{Capture, NativeWindow};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use eframe::{egui, egui_wgpu};
 use std::{
     mem::size_of,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicIsize, Ordering},
     },
 };
 use windows::{
     Win32::{
         Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM},
         Graphics::Dwm::{
-            DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmSetWindowAttribute,
+            DWMWA_CLOAK, DWMWA_CLOAKED, DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush,
+            DwmGetWindowAttribute, DwmSetWindowAttribute,
         },
-        System::LibraryLoader::GetModuleHandleW,
+        System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentProcessId},
         UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
     },
     core::w,
@@ -102,6 +103,7 @@ impl OverlayHost {
             ])
             .with_clamp_size_to_monitor_size(false)
             .with_decorations(false)
+            .with_transparent(true)
             .with_resizable(false)
             .with_taskbar(false)
             .with_always_on_top()
@@ -123,9 +125,182 @@ pub struct Presentation {
     owner: NativeWindow,
     window: NativeWindow,
     posted: Arc<AtomicBool>,
+    palette: Arc<AtomicIsize>,
 }
 
 impl Presentation {
+    /// Keep the native floating palette owned by the canvas. Windows then keeps
+    /// it above its transparent owner even when drawing focuses the canvas.
+    pub fn own_palette(&self) {
+        let cached = HWND(self.palette.load(Ordering::Relaxed) as *mut _);
+        if !cached.is_invalid()
+            && unsafe {
+                IsWindow(Some(cached)).as_bool()
+                    && GetWindow(cached, GW_OWNER).ok() == Some(HWND(self.window.0 as *mut _))
+            }
+        {
+            return;
+        }
+        struct Find {
+            root: HWND,
+            found: Option<HWND>,
+        }
+        unsafe extern "system" fn find(window: HWND, parameter: LPARAM) -> windows::core::BOOL {
+            unsafe {
+                let state = &mut *(parameter.0 as *mut Find);
+                let mut process = 0;
+                GetWindowThreadProcessId(window, Some(&mut process));
+                if process == GetCurrentProcessId() && window != state.root {
+                    let mut title = [0u16; 128];
+                    let length = GetWindowTextW(window, &mut title);
+                    if String::from_utf16_lossy(&title[..length as usize])
+                        == "FastShot — Инструменты"
+                    {
+                        state.found = Some(window);
+                        return false.into();
+                    }
+                }
+                true.into()
+            }
+        }
+        unsafe {
+            let root = HWND(self.window.0 as *mut _);
+            let mut state = Find { root, found: None };
+            let _ = EnumWindows(Some(find), LPARAM((&mut state as *mut Find) as isize));
+            if let Some(window) = state.found {
+                self.palette.store(window.0 as isize, Ordering::Relaxed);
+                if GetWindow(window, GW_OWNER).ok() != Some(root) {
+                    SetWindowLongPtrW(window, GWLP_HWNDPARENT, root.0 as isize);
+                    let _ = SetWindowPos(
+                        window,
+                        Some(HWND_TOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Capture the current desktop without our annotation layer or its palette.
+    /// Cloaking keeps the composition surfaces alive and also works on older
+    /// Windows 10 versions which cannot exclude windows from screen capture.
+    pub fn snapshot(&self, include_cursor: bool) -> Result<image::RgbaImage> {
+        unsafe extern "system" fn collect(hwnd: HWND, lp: LPARAM) -> windows::core::BOOL {
+            unsafe {
+                let mut process = 0;
+                GetWindowThreadProcessId(hwnd, Some(&mut process));
+                let mut cloaked = 0_u32;
+                if process == GetCurrentProcessId()
+                    && IsWindowVisible(hwnd).as_bool()
+                    && DwmGetWindowAttribute(
+                        hwnd,
+                        DWMWA_CLOAKED,
+                        (&mut cloaked as *mut u32).cast(),
+                        size_of::<u32>() as u32,
+                    )
+                    .is_ok()
+                    && cloaked == 0
+                {
+                    (*(lp.0 as *mut Vec<HWND>)).push(hwnd);
+                }
+                true.into()
+            }
+        }
+        struct Restore(Vec<HWND>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                unsafe {
+                    let value = 0_i32;
+                    for window in &self.0 {
+                        let _ = DwmSetWindowAttribute(
+                            *window,
+                            DWMWA_CLOAK,
+                            (&value as *const i32).cast(),
+                            size_of::<i32>() as u32,
+                        );
+                    }
+                    let _ = DwmFlush();
+                }
+            }
+        }
+        unsafe {
+            let mut rect = windows::Win32::Foundation::RECT::default();
+            GetWindowRect(HWND(self.window.0 as *mut _), &mut rect)?;
+            let mut windows = Vec::new();
+            EnumWindows(
+                Some(collect),
+                LPARAM((&mut windows as *mut Vec<HWND>) as isize),
+            )?;
+            let restore = Restore(windows);
+            let value = 1_i32;
+            for window in &restore.0 {
+                DwmSetWindowAttribute(
+                    *window,
+                    DWMWA_CLOAK,
+                    (&value as *const i32).cast(),
+                    size_of::<i32>() as u32,
+                )?;
+            }
+            DwmFlush()?;
+            let capture = crate::native::capture_desktop_with_cursor(include_cursor)?;
+            let x = rect.left - capture.x;
+            let y = rect.top - capture.y;
+            let width = rect.right - rect.left;
+            let height = rect.bottom - rect.top;
+            if x < 0
+                || y < 0
+                || width <= 0
+                || height <= 0
+                || x as u64 + width as u64 > capture.image.width() as u64
+                || y as u64 + height as u64 > capture.image.height() as u64
+            {
+                bail!("Размер рабочего стола изменился. Начните новый захват.")
+            }
+            Ok(image::imageops::crop_imm(
+                &capture.image,
+                x as u32,
+                y as u32,
+                width as u32,
+                height as u32,
+            )
+            .to_image())
+        }
+    }
+
+    pub fn focus_drawing(&self, drawing: bool) {
+        unsafe {
+            let root = HWND(self.window.0 as *mut _);
+            if drawing {
+                let _ = SetForegroundWindow(root);
+            } else {
+                let mut point = windows::Win32::Foundation::POINT::default();
+                let _ = GetCursorPos(&mut point);
+                let mut below = GetWindow(root, GW_HWNDNEXT).ok();
+                while let Some(window) = below {
+                    let mut process = 0;
+                    GetWindowThreadProcessId(window, Some(&mut process));
+                    let mut rect = windows::Win32::Foundation::RECT::default();
+                    if process != GetCurrentProcessId()
+                        && IsWindowVisible(window).as_bool()
+                        && GetWindowRect(window, &mut rect).is_ok()
+                        && point.x >= rect.left
+                        && point.x < rect.right
+                        && point.y >= rect.top
+                        && point.y < rect.bottom
+                    {
+                        let _ = SetForegroundWindow(window);
+                        break;
+                    }
+                    below = GetWindow(window, GW_HWNDNEXT).ok();
+                }
+            }
+        }
+    }
+
     pub fn prepare(owner: NativeWindow, window: NativeWindow, capture: &Capture) -> Result<Self> {
         unsafe {
             let hwnd = HWND(window.0 as *mut _);
@@ -158,6 +333,7 @@ impl Presentation {
             owner,
             window,
             posted: Arc::new(AtomicBool::new(false)),
+            palette: Arc::new(AtomicIsize::new(0)),
         })
     }
 
@@ -228,6 +404,10 @@ impl egui_wgpu::CallbackTrait for PresentPaint {
 
 pub fn renderer_options() -> egui_wgpu::WgpuConfiguration {
     egui_wgpu::WgpuConfiguration {
+        // DX12 supports Mailbox: present the newest frame to the compositor
+        // without letting stale pointer positions accumulate in a FIFO queue.
+        present_mode: wgpu::PresentMode::Mailbox,
+        desired_maximum_frame_latency: Some(1),
         wgpu_setup: egui_wgpu::WgpuSetupCreateNew {
             instance_descriptor: wgpu::InstanceDescriptor {
                 backends: wgpu::Backends::DX12,

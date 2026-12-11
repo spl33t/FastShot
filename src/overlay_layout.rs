@@ -1,5 +1,76 @@
 use eframe::egui::{CursorIcon, Pos2, Rect, Vec2};
 
+pub fn palette_screen(
+    selection: Rect,
+    screen: Rect,
+    monitors: &[Rect],
+    preferred: Option<Pos2>,
+) -> Rect {
+    let target = preferred.unwrap_or(selection.max);
+    let mut best = screen;
+    let mut best_area = -1.0;
+    let mut best_distance = f32::INFINITY;
+    for monitor in monitors
+        .iter()
+        .map(|monitor| monitor.intersect(screen))
+        .filter(Rect::is_positive)
+    {
+        let intersection = monitor.intersect(selection);
+        let area = if preferred.is_some() || !intersection.is_positive() {
+            0.0
+        } else {
+            intersection.area()
+        };
+        let distance = monitor.distance_sq_to_pos(target);
+        if area > best_area || (area == best_area && distance < best_distance) {
+            best = monitor;
+            best_area = area;
+            best_distance = distance;
+        }
+    }
+    best
+}
+
+pub fn palette_placement(
+    selection: Rect,
+    screen: Rect,
+    monitors: &[Rect],
+    size: Vec2,
+    preferred: Option<Pos2>,
+    editor: Option<Rect>,
+) -> (Pos2, Rect) {
+    let bounds = palette_screen(selection, screen, monitors, preferred);
+    let initial = palette_position(selection, bounds, size, preferred, editor);
+    if preferred.is_some() || !Rect::from_min_size(initial, size).intersects(selection.expand(5.0))
+    {
+        return (initial, bounds);
+    }
+    let mut best = None;
+    for monitor in monitors
+        .iter()
+        .map(|monitor| monitor.intersect(screen))
+        .filter(Rect::is_positive)
+    {
+        if monitor.width() < size.x + 8.0 || monitor.height() < size.y + 8.0 {
+            continue;
+        }
+        let position = palette_position(selection, monitor, size, None, editor);
+        let rect = Rect::from_min_size(position, size);
+        if rect.intersects(selection.expand(5.0))
+            || editor.is_some_and(|editor| rect.intersects(editor.expand(5.0)))
+        {
+            continue;
+        }
+        let distance = rect.distance_sq_to_pos(selection.max);
+        if best.is_none_or(|(_, _, old_distance)| distance < old_distance) {
+            best = Some((position, monitor, distance));
+        }
+    }
+    best.map_or((initial, bounds), |(position, monitor, _)| {
+        (position, monitor)
+    })
+}
+
 pub fn fit_popup(position: Pos2, size: Vec2, screen: Rect) -> Pos2 {
     Pos2::new(
         position.x.clamp(
@@ -13,30 +84,48 @@ pub fn fit_popup(position: Pos2, size: Vec2, screen: Rect) -> Pos2 {
     )
 }
 
-pub fn toolbar_positions(selection: Rect, screen: Rect, side: Vec2, actions: Vec2) -> (Pos2, Pos2) {
-    let gap = 5.0;
-    let side_x = if selection.right() + gap + side.x <= screen.right() {
-        selection.right() + gap
-    } else if selection.left() - gap - side.x >= screen.left() {
-        selection.left() - gap - side.x
-    } else {
-        screen.right() - side.x - gap
-    };
-    let action_y = if selection.bottom() + gap + actions.y <= screen.bottom() {
-        selection.bottom() + gap
-    } else if selection.top() - gap - actions.y >= screen.top() {
-        selection.top() - gap - actions.y
-    } else {
-        selection.bottom() - gap - actions.y
-    };
-    (
-        fit_popup(Pos2::new(side_x, selection.bottom() - side.y), side, screen),
-        fit_popup(
-            Pos2::new(selection.right() - actions.x, action_y),
-            actions,
-            screen,
-        ),
-    )
+/// Place the entire palette outside the crop when possible. A position chosen
+/// by dragging stays put as sections expand, subject only to screen bounds.
+pub fn palette_position(
+    selection: Rect,
+    screen: Rect,
+    size: Vec2,
+    preferred: Option<Pos2>,
+    editor: Option<Rect>,
+) -> Pos2 {
+    if let Some(position) = preferred.filter(|p| p.x.is_finite() && p.y.is_finite()) {
+        return fit_popup(position, size, screen);
+    }
+    let gap = 6.0;
+    for position in [
+        Pos2::new(selection.right() - size.x, selection.bottom() + gap),
+        Pos2::new(selection.right() - size.x, selection.top() - size.y - gap),
+        Pos2::new(selection.right() + gap, selection.bottom() - size.y),
+        Pos2::new(selection.left() - size.x - gap, selection.bottom() - size.y),
+    ] {
+        let position = fit_popup(position, size, screen);
+        let rect = Rect::from_min_size(position, size);
+        if !rect.intersects(selection.expand(gap - 0.1))
+            && !editor.is_some_and(|editor| rect.intersects(editor.expand(gap)))
+        {
+            return position;
+        }
+    }
+    let fallback = fit_popup(selection.max - size - Vec2::splat(gap), size, screen);
+    for position in [
+        fallback,
+        Pos2::new(selection.left() + gap, selection.bottom() - size.y - gap),
+        Pos2::new(selection.right() - size.x - gap, selection.top() + gap),
+        selection.min + Vec2::splat(gap),
+    ] {
+        let position = fit_popup(position, size, screen);
+        if !editor.is_some_and(|editor| {
+            Rect::from_min_size(position, size).intersects(editor.expand(gap))
+        }) {
+            return position;
+        }
+    }
+    fallback
 }
 
 pub fn handles(rect: Rect) -> [Pos2; 8] {
@@ -134,20 +223,79 @@ pub fn resize(rect: Rect, handle: usize, delta: Vec2, screen: Rect) -> Rect {
 mod tests {
     use super::*;
     #[test]
-    fn panels_stay_visible_for_a_selection_at_each_screen_corner() {
-        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0));
-        let side = Vec2::new(29.0, 230.0);
-        let actions = Vec2::new(180.0, 29.0);
-        for origin in [
-            Pos2::ZERO,
-            Pos2::new(1800.0, 0.0),
-            Pos2::new(0.0, 1000.0),
-            Pos2::new(1800.0, 1000.0),
+    fn monitor_placement_uses_visible_displays_and_adjacent_space() {
+        let screen = Rect::from_min_max(Pos2::new(-1200.0, -200.0), Pos2::new(2400.0, 900.0));
+        let monitors = [
+            Rect::from_min_max(Pos2::new(-1200.0, 0.0), Pos2::new(0.0, 700.0)),
+            Rect::from_min_max(Pos2::new(0.0, -200.0), Pos2::new(1200.0, 800.0)),
+            Rect::from_min_max(Pos2::new(1200.0, 100.0), Pos2::new(2400.0, 900.0)),
+        ];
+        for monitor in monitors {
+            let selection = Rect::from_center_size(monitor.center(), Vec2::new(600.0, 300.0));
+            let size = Vec2::new(288.0, 90.0);
+            let (position, bounds) =
+                palette_placement(selection, screen, &monitors, size, None, None);
+            let panel = Rect::from_min_size(position, size);
+            assert_eq!(bounds, monitor);
+            assert!(monitor.contains_rect(panel));
+            assert!(!panel.intersects(selection));
+        }
+        let size = Vec2::new(288.0, 90.0);
+        let (position, bounds) =
+            palette_placement(monitors[1], screen, &monitors, size, None, None);
+        assert!(!Rect::from_min_size(position, size).intersects(monitors[1]));
+        assert!(bounds.contains_rect(Rect::from_min_size(position, size)));
+        let (_, manual_bounds) = palette_placement(
+            monitors[2],
+            screen,
+            &monitors,
+            size,
+            Some(Pos2::new(-1000.0, 60.0)),
+            None,
+        );
+        assert_eq!(manual_bounds, monitors[0]);
+    }
+
+    #[test]
+    fn the_whole_palette_prefers_space_outside_the_crop_and_stays_on_screen() {
+        for screen in [
+            Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 240.0)),
+            Rect::from_min_size(Pos2::new(-1280.0, 0.0), Vec2::new(1280.0, 720.0)),
+            Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0 / 1.75, 1080.0 / 1.75)),
         ] {
-            let selection = Rect::from_min_size(origin, Vec2::new(120.0, 80.0));
-            let (a, b) = toolbar_positions(selection, screen, side, actions);
-            assert!(screen.contains_rect(Rect::from_min_size(a, side)));
-            assert!(screen.contains_rect(Rect::from_min_size(b, actions)));
+            for height in [54.0, 90.0, 188.0] {
+                let size = Vec2::new(288.0, height);
+                for selection in [
+                    screen,
+                    Rect::from_center_size(screen.center(), Vec2::new(100.0, 30.0)),
+                ] {
+                    let position = palette_position(selection, screen, size, None, None);
+                    assert!(screen.contains_rect(Rect::from_min_size(position, size)));
+                }
+            }
+        }
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1040.0, 620.0));
+        let selection = Rect::from_min_max(Pos2::new(300.0, 100.0), Pos2::new(800.0, 350.0));
+        for height in [54.0, 90.0, 188.0, 250.0] {
+            let size = Vec2::new(288.0, height);
+            let rect =
+                Rect::from_min_size(palette_position(selection, screen, size, None, None), size);
+            assert!(!rect.intersects(selection.expand(5.0)), "{rect:?}");
+        }
+    }
+
+    #[test]
+    fn a_dragged_palette_keeps_its_anchor_and_clamps_expansion_to_the_screen() {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+        let anchor = Pos2::new(30.0, 40.0);
+        for size in [Vec2::new(288.0, 54.0), Vec2::new(288.0, 250.0)] {
+            assert_eq!(
+                palette_position(screen, screen, size, Some(anchor), None),
+                anchor
+            );
+            let position =
+                palette_position(screen, screen, size, Some(Pos2::new(5000.0, -1000.0)), None);
+            assert!(screen.contains_rect(Rect::from_min_size(position, size)));
         }
     }
     #[test]

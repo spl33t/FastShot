@@ -1,3 +1,4 @@
+use crate::settings::{Action, Hotkey, Settings};
 use anyhow::{Context, Result, bail};
 use image::RgbaImage;
 use raw_window_handle::{
@@ -9,7 +10,7 @@ use std::{
     num::NonZeroIsize,
     os::windows::process::CommandExt,
     process::{Child, Command},
-    sync::atomic::{AtomicBool, AtomicIsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering},
 };
 use windows::{
     Win32::{
@@ -26,6 +27,33 @@ pub struct Capture {
     pub x: i32,
     pub y: i32,
 }
+
+pub fn monitor_rects() -> Vec<[i32; 4]> {
+    unsafe extern "system" fn collect(
+        _: HMONITOR,
+        _: HDC,
+        rect: *mut RECT,
+        data: LPARAM,
+    ) -> windows::core::BOOL {
+        unsafe {
+            if let Some(rect) = rect.as_ref() {
+                let monitors = &mut *(data.0 as *mut Vec<[i32; 4]>);
+                monitors.push([rect.left, rect.top, rect.right, rect.bottom]);
+            }
+        }
+        true.into()
+    }
+    let mut monitors = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(collect),
+            LPARAM((&mut monitors as *mut Vec<[i32; 4]>) as isize),
+        );
+    }
+    monitors
+}
 struct CaptureResources {
     screen: HDC,
     memory: HDC,
@@ -41,8 +69,79 @@ impl Drop for CaptureResources {
     }
 }
 pub fn capture_desktop() -> Result<Capture> {
+    capture_desktop_with_cursor(false)
+}
+
+struct CapturedCursor {
+    icon: HICON,
+    position: POINT,
+    hotspot: POINT,
+}
+
+impl CapturedCursor {
+    fn current() -> Result<Option<Self>> {
+        unsafe {
+            let mut cursor = CURSORINFO {
+                cbSize: size_of::<CURSORINFO>() as u32,
+                ..Default::default()
+            };
+            GetCursorInfo(&mut cursor)?;
+            if cursor.flags != CURSOR_SHOWING {
+                return Ok(None);
+            }
+            let icon = CopyIcon(HICON(cursor.hCursor.0))?;
+            let mut info = ICONINFO::default();
+            if let Err(error) = GetIconInfo(icon, &mut info) {
+                let _ = DestroyIcon(icon);
+                return Err(error.into());
+            }
+            let _ = DeleteObject(info.hbmMask.into());
+            if !info.hbmColor.0.is_null() {
+                let _ = DeleteObject(info.hbmColor.into());
+            }
+            Ok(Some(Self {
+                icon,
+                position: cursor.ptScreenPos,
+                hotspot: POINT {
+                    x: info.xHotspot as i32,
+                    y: info.yHotspot as i32,
+                },
+            }))
+        }
+    }
+    fn draw(&self, target: HDC, origin: POINT) -> Result<()> {
+        unsafe {
+            DrawIconEx(
+                target,
+                self.position.x - origin.x - self.hotspot.x,
+                self.position.y - origin.y - self.hotspot.y,
+                self.icon,
+                0,
+                0,
+                0,
+                None,
+                DI_NORMAL,
+            )?;
+        }
+        Ok(())
+    }
+}
+impl Drop for CapturedCursor {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyIcon(self.icon);
+        }
+    }
+}
+
+pub fn capture_desktop_with_cursor(include_cursor: bool) -> Result<Capture> {
     unsafe {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let cursor = if include_cursor {
+            CapturedCursor::current()?
+        } else {
+            None
+        };
         let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
         let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
         let width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
@@ -76,8 +175,16 @@ pub fn capture_desktop() -> Result<Capture> {
             y,
             SRCCOPY | CAPTUREBLT,
         );
+        let copied = copied
+            .context("Ошибка захвата рабочего стола")
+            .and_then(|_| {
+                if let Some(cursor) = &cursor {
+                    cursor.draw(memory, POINT { x, y })?;
+                }
+                Ok(())
+            });
         SelectObject(memory, previous);
-        copied.context("Ошибка захвата рабочего стола")?;
+        copied?;
         let mut bytes = vec![0; width as usize * height as usize * 4];
         let mut info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -138,8 +245,15 @@ pub const CAPTURE_MESSAGE: u32 = WM_APP + 2;
 const TRAY_CALLBACK: u32 = WM_APP + 1;
 const MENU_CAPTURE: usize = 1;
 const MENU_EXIT: usize = 2;
+const MENU_SETTINGS: usize = 3;
+const MENU_DRAW: usize = 4;
+pub const SETTINGS_CHANGED: u32 = WM_APP + 3;
+pub const CHANGE_HOTKEY: u32 = WM_APP + 4;
+pub const COPY_NOTIFICATION: u32 = WM_APP + 5;
+const MENU_QUICK_CAPTURE: usize = 5;
 static HOOK_WINDOW: AtomicIsize = AtomicIsize::new(0);
 static F12_DOWN: AtomicBool = AtomicBool::new(false);
+static HOOK_BINDINGS: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
 
 unsafe extern "system" fn keyboard_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
@@ -150,17 +264,33 @@ unsafe extern "system" fn keyboard_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LR
                     if F12_DOWN.swap(false, Ordering::Relaxed) {
                         return LRESULT(1);
                     }
-                } else if (wp.0 == WM_KEYDOWN as usize || wp.0 == WM_SYSKEYDOWN as usize)
-                    && GetAsyncKeyState(VK_CONTROL.0 as i32) < 0
-                    && GetAsyncKeyState(VK_MENU.0 as i32) >= 0
-                    && GetAsyncKeyState(VK_SHIFT.0 as i32) >= 0
-                {
-                    if !F12_DOWN.swap(true, Ordering::Relaxed) {
-                        let hwnd =
-                            HWND(HOOK_WINDOW.load(Ordering::Relaxed) as *mut std::ffi::c_void);
-                        let _ = PostMessageW(Some(hwnd), CAPTURE_MESSAGE, WPARAM(0), LPARAM(0));
+                } else if wp.0 == WM_KEYDOWN as usize || wp.0 == WM_SYSKEYDOWN as usize {
+                    for (index, packed) in HOOK_BINDINGS.iter().enumerate() {
+                        let packed = packed.load(Ordering::Relaxed);
+                        if packed == 0 {
+                            continue;
+                        }
+                        let binding = Hotkey::unpack(packed);
+                        if (GetAsyncKeyState(VK_CONTROL.0 as i32) < 0) == binding.control
+                            && (GetAsyncKeyState(VK_MENU.0 as i32) < 0) == binding.alt
+                            && (GetAsyncKeyState(VK_SHIFT.0 as i32) < 0) == binding.shift
+                            && GetAsyncKeyState(VK_LWIN.0 as i32) >= 0
+                            && GetAsyncKeyState(VK_RWIN.0 as i32) >= 0
+                        {
+                            if !F12_DOWN.swap(true, Ordering::Relaxed) {
+                                let hwnd =
+                                    HWND(HOOK_WINDOW.load(Ordering::Relaxed)
+                                        as *mut std::ffi::c_void);
+                                let _ = PostMessageW(
+                                    Some(hwnd),
+                                    CAPTURE_MESSAGE,
+                                    WPARAM(index + 1),
+                                    LPARAM(0),
+                                );
+                            }
+                            return LRESULT(1);
+                        }
                     }
-                    return LRESULT(1);
                 }
             }
         }
@@ -168,15 +298,249 @@ unsafe extern "system" fn keyboard_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LR
     }
 }
 
+pub struct HotkeyRegistration {
+    window: HWND,
+    binding: Hotkey,
+    hook: Option<HHOOK>,
+    id: i32,
+}
+
+impl HotkeyRegistration {
+    fn new(window: HWND, id: i32, binding: Hotkey) -> Result<Self> {
+        unsafe {
+            let hook =
+                match RegisterHotKey(Some(window), id, binding.modifiers(), binding.key as u32) {
+                    Ok(()) => None,
+                    // Windows reserves F12 for debuggers. Preserve the existing
+                    // fallback for this key, with the user's exact modifier set.
+                    Err(_) if binding.key == VK_F12.0 => {
+                        HOOK_WINDOW.store(window.0 as isize, Ordering::Relaxed);
+                        let hook = SetWindowsHookExW(
+                            WH_KEYBOARD_LL,
+                            Some(keyboard_hook),
+                            Some(GetModuleHandleW(None)?.into()),
+                            0,
+                        )?;
+                        HOOK_BINDINGS[(id - 1) as usize].store(binding.packed(), Ordering::Relaxed);
+                        Some(hook)
+                    }
+                    Err(error) => {
+                        return Err(error).context(format!(
+                            "Сочетание {} уже занято или зарезервировано Windows",
+                            binding.label()
+                        ));
+                    }
+                };
+            Ok(Self {
+                window,
+                binding,
+                hook,
+                id,
+            })
+        }
+    }
+}
+
+impl Drop for HotkeyRegistration {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(hook) = self.hook {
+                let _ = UnhookWindowsHookEx(hook);
+                HOOK_BINDINGS[(self.id - 1) as usize].store(0, Ordering::Relaxed);
+                if HOOK_BINDINGS
+                    .iter()
+                    .all(|binding| binding.load(Ordering::Relaxed) == 0)
+                {
+                    HOOK_WINDOW.store(0, Ordering::Relaxed);
+                    F12_DOWN.store(false, Ordering::Relaxed);
+                }
+            } else {
+                let _ = UnregisterHotKey(Some(self.window), self.id);
+            }
+        }
+    }
+}
+
+pub fn tray_window() -> Option<HWND> {
+    let title =
+        windows::core::HSTRING::from(format!("FastShot tray {}", Settings::instance_key().ok()?));
+    unsafe { FindWindowW(w!("ScreenTextTrayHost"), &title).ok() }
+}
+
+pub fn change_capture_hotkeys(window: HWND, settings: &Settings) -> Result<()> {
+    let binding = settings.binding(Action::Capture);
+    if let Some(tray) = tray_window() {
+        let changed = unsafe {
+            SendMessageW(
+                tray,
+                CHANGE_HOTKEY,
+                Some(WPARAM(binding.packed() as usize)),
+                Some(LPARAM(
+                    settings.binding(Action::CaptureScreen).packed() as isize
+                )),
+            )
+        };
+        if changed.0 == 0 {
+            bail!(
+                "Не удалось применить сочетания {} и {}: одно из них занято или недоступно.",
+                binding.label(),
+                settings.binding(Action::CaptureScreen).label()
+            );
+        }
+        Ok(())
+    } else {
+        // Standalone settings can validate availability without leaving a
+        // global registration behind after the window closes.
+        drop(register_hotkeys(window, settings)?);
+        Ok(())
+    }
+}
+
+fn register_hotkeys(window: HWND, settings: &Settings) -> Result<[HotkeyRegistration; 2]> {
+    Ok([
+        HotkeyRegistration::new(window, 1, settings.binding(Action::Capture))?,
+        HotkeyRegistration::new(window, 2, settings.binding(Action::CaptureScreen))?,
+    ])
+}
+
+pub fn notify_copy(text: bool) {
+    if let Some(tray) = tray_window() {
+        unsafe {
+            let _ = PostMessageW(
+                Some(tray),
+                COPY_NOTIFICATION,
+                WPARAM(text as usize),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+pub fn quick_capture(settings: &Settings) -> Result<()> {
+    let capture = capture_desktop_with_cursor(settings.include_cursor)?;
+    if settings.autosave {
+        crate::settings::save_screenshot(&capture.image, &settings.save_directory)?;
+    }
+    crate::clipboard::copy_image(&capture.image)?;
+    if settings.notify_copy {
+        notify_copy(false);
+    }
+    Ok(())
+}
+
 struct TrayState {
     icon: HICON,
     data: NOTIFYICONDATAW,
     child: Option<Child>,
+    settings_child: Option<Child>,
+    quick_child: Option<Child>,
+    settings: Settings,
+    hotkeys: Option<[HotkeyRegistration; 2]>,
+    copy_notice: Option<crate::copy_notification::CopyNotification>,
     taskbar_message: u32,
     done: bool,
 }
 impl TrayState {
-    fn capture(&mut self) {
+    fn set_hotkeys(&mut self, window: HWND, settings: &Settings) -> Result<()> {
+        if self.hotkeys.as_ref().is_some_and(|hotkeys| {
+            hotkeys[0].binding == settings.binding(Action::Capture)
+                && hotkeys[1].binding == settings.binding(Action::CaptureScreen)
+        }) {
+            return Ok(());
+        }
+        let previous = self.hotkeys.take().map(|hotkeys| {
+            let bindings = [hotkeys[0].binding, hotkeys[1].binding];
+            drop(hotkeys);
+            bindings
+        });
+        match register_hotkeys(window, settings) {
+            Ok(hotkey) => {
+                self.hotkeys = Some(hotkey);
+                Ok(())
+            }
+            Err(error) => {
+                if let Some(previous) = previous {
+                    let mut restored = settings.clone();
+                    restored.hotkeys.insert(Action::Capture, previous[0]);
+                    restored.hotkeys.insert(Action::CaptureScreen, previous[1]);
+                    self.hotkeys = Some(
+                        register_hotkeys(window, &restored)
+                            .context("Не удалось восстановить прежнюю горячую клавишу")?,
+                    );
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn quick_capture(&mut self) {
+        if self
+            .quick_child
+            .as_mut()
+            .is_some_and(|child| matches!(child.try_wait(), Ok(None)))
+        {
+            return;
+        }
+        match std::env::current_exe().and_then(|exe| {
+            Command::new(exe)
+                .arg("--quick-capture")
+                .creation_flags(0x08000000)
+                .spawn()
+        }) {
+            Ok(child) => self.quick_child = Some(child),
+            Err(error) => show_error(&format!("Не удалось сделать снимок всего экрана: {error}")),
+        }
+    }
+
+    fn notify_copy(&mut self, text: bool) {
+        if !self.settings.notify_copy {
+            return;
+        }
+        if self.copy_notice.is_none() {
+            self.copy_notice = crate::copy_notification::CopyNotification::new().ok();
+        }
+        if let Some(notice) = &mut self.copy_notice {
+            let _ = notice.show(text);
+        }
+    }
+
+    fn update_tip(&mut self) {
+        self.data.szTip.fill(0);
+        for (destination, source) in self.data.szTip.iter_mut().zip(
+            format!(
+                "FastShot — {}",
+                self.settings.binding(Action::Capture).label()
+            )
+            .encode_utf16(),
+        ) {
+            *destination = source;
+        }
+    }
+
+    fn open_settings(&mut self) {
+        if let Some(child) = &mut self.settings_child
+            && matches!(child.try_wait(), Ok(None))
+        {
+            focus_process(child.id());
+            return;
+        }
+        match std::env::current_exe().and_then(|exe| {
+            Command::new(exe)
+                .arg("--settings")
+                .creation_flags(0x08000000)
+                .spawn()
+        }) {
+            Ok(child) => {
+                unsafe {
+                    let _ = AllowSetForegroundWindow(child.id());
+                }
+                self.settings_child = Some(child);
+            }
+            Err(error) => show_error(&format!("Не удалось открыть настройки: {error}")),
+        }
+    }
+
+    fn capture(&mut self, live: bool) {
         if let Some(child) = &mut self.child
             && matches!(child.try_wait(), Ok(None))
         {
@@ -185,7 +549,7 @@ impl TrayState {
         }
         match std::env::current_exe().and_then(|exe| {
             Command::new(exe)
-                .arg("--capture")
+                .arg(if live { "--detach" } else { "--capture" })
                 .creation_flags(0x08000000)
                 .spawn()
         }) {
@@ -213,6 +577,12 @@ impl Drop for TrayState {
             let _ = child.kill();
             let _ = child.wait();
         }
+        if let Some(child) = &mut self.quick_child
+            && matches!(child.try_wait(), Ok(None))
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -232,21 +602,83 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
             return LRESULT(0);
         }
         match message {
+            CHANGE_HOTKEY => {
+                let mut settings = state.settings.clone();
+                settings
+                    .hotkeys
+                    .insert(Action::Capture, Hotkey::unpack(wp.0 as u32));
+                if lp.0 != 0 {
+                    settings
+                        .hotkeys
+                        .insert(Action::CaptureScreen, Hotkey::unpack(lp.0 as u32));
+                }
+                LRESULT(isize::from(state.set_hotkeys(hwnd, &settings).is_ok()))
+            }
+            COPY_NOTIFICATION => {
+                state.notify_copy(wp.0 != 0);
+                LRESULT(0)
+            }
+            SETTINGS_CHANGED => {
+                match Settings::load().and_then(|settings| {
+                    settings.validate()?;
+                    state.set_hotkeys(hwnd, &settings)?;
+                    state.settings = settings;
+                    if !state.settings.notify_copy
+                        && let Some(notice) = &state.copy_notice
+                    {
+                        notice.hide();
+                    }
+                    state.update_tip();
+                    let _ = Shell_NotifyIconW(NIM_MODIFY, &state.data);
+                    Ok(())
+                }) {
+                    Ok(()) => {}
+                    Err(error) => show_error(&format!("Не удалось применить настройки: {error:#}")),
+                }
+                LRESULT(0)
+            }
+            WM_COMMAND if wp.0 & 0xffff == MENU_SETTINGS => {
+                state.open_settings();
+                LRESULT(0)
+            }
+            WM_COMMAND if wp.0 & 0xffff == MENU_DRAW => {
+                state.capture(true);
+                LRESULT(0)
+            }
             WM_HOTKEY | CAPTURE_MESSAGE => {
-                state.capture();
+                if wp.0 == 2 {
+                    state.quick_capture();
+                } else {
+                    state.capture(false);
+                }
                 LRESULT(0)
             }
             TRAY_CALLBACK => {
                 let notification = lp.0 as u32 & 0xffff;
                 match notification {
-                    WM_LBUTTONDBLCLK => state.capture(),
+                    WM_LBUTTONDBLCLK => state.capture(false),
                     WM_RBUTTONUP | WM_CONTEXTMENU => {
                         if let Ok(menu) = CreatePopupMenu() {
                             let _ = AppendMenuW(
                                 menu,
                                 MF_STRING,
                                 MENU_CAPTURE,
-                                w!("Сделать скриншот\tCtrl+F12"),
+                                &windows::core::HSTRING::from(format!(
+                                    "Сделать скриншот\t{}",
+                                    state.settings.binding(Action::Capture).label()
+                                )),
+                            );
+                            let _ =
+                                AppendMenuW(menu, MF_STRING, MENU_DRAW, w!("Рисовать на экране"));
+                            let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, w!("Настройки…"));
+                            let _ = AppendMenuW(
+                                menu,
+                                MF_STRING,
+                                MENU_QUICK_CAPTURE,
+                                &windows::core::HSTRING::from(format!(
+                                    "Весь экран без редактора\t{}",
+                                    state.settings.binding(Action::CaptureScreen).label()
+                                )),
                             );
                             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
                             let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT, w!("Выход"));
@@ -265,10 +697,19 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
                             .0 as usize;
                             let _ = DestroyMenu(menu);
                             if command == MENU_CAPTURE {
-                                state.capture();
+                                state.capture(false);
                             }
                             if command == MENU_EXIT {
                                 state.done = true;
+                            }
+                            if command == MENU_SETTINGS {
+                                state.open_settings();
+                            }
+                            if command == MENU_DRAW {
+                                state.capture(true);
+                            }
+                            if command == MENU_QUICK_CAPTURE {
+                                state.quick_capture();
                             }
                             let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
                         }
@@ -326,9 +767,16 @@ fn tray_icon() -> Result<HICON> {
     Ok(unsafe { CreateIcon(None, 32, 32, 1, 32, mask.as_ptr(), pixels.as_ptr())? })
 }
 
-pub fn run_tray() -> Result<()> {
+pub fn run_tray(settings: Settings) -> Result<()> {
     unsafe {
-        let mutex = CreateMutexW(None, false, w!("Local\\ScreenText.Tray.0.2"))?;
+        let instance_key = Settings::instance_key()?;
+        let mutex_name = if std::env::var_os("FASTSHOT_CONFIG_DIR").is_some() {
+            format!("Local\\FastShot.Tray.{instance_key}")
+        } else {
+            // Share the normal-instance lock with earlier portable builds.
+            "Local\\ScreenText.Tray.0.2".into()
+        };
+        let mutex = CreateMutexW(None, false, &windows::core::HSTRING::from(mutex_name))?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             CloseHandle(mutex)?;
             return Ok(());
@@ -339,6 +787,11 @@ pub fn run_tray() -> Result<()> {
             icon,
             data: NOTIFYICONDATAW::default(),
             child: None,
+            settings_child: None,
+            quick_child: None,
+            settings,
+            hotkeys: None,
+            copy_notice: None,
             taskbar_message: RegisterWindowMessageW(w!("TaskbarCreated")),
             done: false,
         });
@@ -352,7 +805,7 @@ pub fn run_tray() -> Result<()> {
         let window = CreateWindowExW(
             WS_EX_TOOLWINDOW,
             class.lpszClassName,
-            w!("FastShot tray"),
+            &windows::core::HSTRING::from(format!("FastShot tray {instance_key}")),
             WS_POPUP,
             0,
             0,
@@ -369,33 +822,11 @@ pub fn run_tray() -> Result<()> {
         state.data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         state.data.uCallbackMessage = TRAY_CALLBACK;
         state.data.hIcon = icon;
-        for (destination, source) in state
-            .data
-            .szTip
-            .iter_mut()
-            .zip("FastShot — Ctrl+F12".encode_utf16())
-        {
-            *destination = source;
-        }
+        state.update_tip();
         if !Shell_NotifyIconW(NIM_ADD, &state.data).as_bool() {
             bail!("Не удалось добавить значок в трей")
         }
-        let registered =
-            RegisterHotKey(Some(window), 1, MOD_CONTROL | MOD_NOREPEAT, VK_F12.0 as u32).is_ok();
-        let hook = if !registered {
-            HOOK_WINDOW.store(window.0 as isize, Ordering::Relaxed);
-            Some(
-                SetWindowsHookExW(
-                    WH_KEYBOARD_LL,
-                    Some(keyboard_hook),
-                    Some(instance.into()),
-                    0,
-                )
-                .context("Не удалось включить Ctrl+F12")?,
-            )
-        } else {
-            None
-        };
+        state.set_hotkeys(window, &state.settings.clone())?;
         let mut message = MSG::default();
         loop {
             if state.done {
@@ -407,12 +838,7 @@ pub fn run_tray() -> Result<()> {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
-        if registered {
-            let _ = UnregisterHotKey(Some(window), 1);
-        }
-        if let Some(hook) = hook {
-            let _ = UnhookWindowsHookEx(hook);
-        }
+        drop(state.hotkeys.take());
         let _ = DestroyWindow(window);
         CloseHandle(mutex)?;
         drop(state);
