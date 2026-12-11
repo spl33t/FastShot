@@ -21,7 +21,7 @@ public static class CaptureInputProbe {
  public static bool EscapeAvailable(){bool ok=RegisterHotKey(IntPtr.Zero,29001,0x4000,0x1b);if(ok)UnregisterHotKey(IntPtr.Zero,29001);return ok;}
  public static uint Owner(IntPtr window){uint process;GetWindowThreadProcessId(window,out process);return process;}
  public static string Class(IntPtr window){var text=new StringBuilder(256);GetClassNameW(window,text,256);return text.ToString();}
- public static IntPtr Find(uint wanted){IntPtr found=IntPtr.Zero;EnumWindows((window,p)=>{if(Owner(window)==wanted){var text=new StringBuilder(256);GetWindowTextW(window,text,256);if(text.ToString()=="FastShot Overlay"){found=window;return false;}}return true;},IntPtr.Zero);return found;}
+ public static IntPtr Find(uint wanted){IntPtr found=IntPtr.Zero;EnumWindows((window,p)=>{if(Owner(window)==wanted){var text=new StringBuilder(256);GetWindowTextW(window,text,256);if(text.ToString()=="FastShot"){found=window;return false;}}return true;},IntPtr.Zero);return found;}
 }
 '@
 $captureInputExecutable = [IO.Path]::GetFullPath($Executable)

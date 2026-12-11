@@ -134,54 +134,6 @@ impl HasDisplayHandle for NativeWindow {
         })
     }
 }
-pub fn configure_overlay(window: NativeWindow, x: i32, y: i32, width: i32, height: i32) {
-    unsafe {
-        let hwnd = HWND(window.0 as *mut std::ffi::c_void);
-        SetWindowLongPtrW(hwnd, GWL_STYLE, WS_POPUP.0 as isize);
-        SetWindowLongPtrW(
-            hwnd,
-            GWL_EXSTYLE,
-            (WS_EX_TOPMOST | WS_EX_TOOLWINDOW).0 as isize,
-        );
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            x,
-            y,
-            width,
-            height,
-            SWP_FRAMECHANGED | SWP_SHOWWINDOW,
-        );
-        let _ = SetForegroundWindow(hwnd);
-    }
-}
-
-pub fn enforce_overlay_style(window: NativeWindow) -> bool {
-    unsafe {
-        let hwnd = HWND(window.0 as *mut std::ffi::c_void);
-        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-        let extended = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let desired = (style & !(WS_OVERLAPPEDWINDOW.0 as isize)) | WS_POPUP.0 as isize;
-        let desired_extended = (extended & !((WS_EX_APPWINDOW | WS_EX_WINDOWEDGE).0 as isize))
-            | WS_EX_TOOLWINDOW.0 as isize;
-        if style == desired && extended == desired_extended {
-            return false;
-        }
-        SetWindowLongPtrW(hwnd, GWL_STYLE, desired);
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired_extended);
-        let _ = SetWindowPos(
-            hwnd,
-            None,
-            0,
-            0,
-            0,
-            0,
-            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-        true
-    }
-}
-
 pub const CAPTURE_MESSAGE: u32 = WM_APP + 2;
 const TRAY_CALLBACK: u32 = WM_APP + 1;
 const MENU_CAPTURE: usize = 1;

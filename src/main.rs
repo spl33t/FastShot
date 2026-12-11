@@ -7,6 +7,7 @@ mod native;
 mod ocr;
 mod ocr_selection;
 mod overlay_layout;
+mod overlay_window;
 
 use anyhow::{Context, Result, bail};
 use document::{Document, Fonts, TextNote};
@@ -128,18 +129,14 @@ fn run() -> Result<()> {
     if capture_input.take_escapes() > 0 {
         return Ok(());
     }
+    let host = overlay_window::OverlayHost::new(&capture)?;
+    let owner = host.window();
     let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([64.0, 64.0])
-            .with_decorations(false)
-            .with_resizable(false)
-            .with_taskbar(false)
-            .with_always_on_top()
-            .with_visible(false),
+        viewport: host.viewport(&capture),
         ..Default::default()
     };
     eframe::run_native(
-        "FastShot Overlay",
+        "FastShot",
         options,
         Box::new(move |cc| {
             Ok(Box::new(app::ScreenText::new(
@@ -149,7 +146,8 @@ fn run() -> Result<()> {
                 languages,
                 demo,
                 capture_input,
-            )))
+                owner,
+            )?))
         }),
     )
     .map_err(|error| anyhow::anyhow!(error.to_string()))

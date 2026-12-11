@@ -11,6 +11,7 @@ Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 public static class ScreenTextUiProbe {
+ public delegate bool Callback(IntPtr window,IntPtr parameter);
  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
  [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
  [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
@@ -21,12 +22,16 @@ public static class ScreenTextUiProbe {
  [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr window, ref POINT point);
  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
  [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
+ [DllImport("user32.dll")] public static extern bool EnumWindows(Callback callback,IntPtr parameter);
+ [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window,out uint process);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr window,System.Text.StringBuilder text,int length);
+ public static IntPtr Find(uint wanted){IntPtr found=IntPtr.Zero;EnumWindows((window,p)=>{uint process;GetWindowThreadProcessId(window,out process);if(process==wanted){var text=new System.Text.StringBuilder(128);GetWindowTextW(window,text,128);if(text.ToString()=="FastShot"||text.ToString()=="FastShot Overlay"){found=window;return false;}}return true;},IntPtr.Zero);return found;}
 }
 '@
 [void][ScreenTextUiProbe]::SetThreadDpiAwarenessContext([IntPtr](-4))
 $screenTextProcess = Get-Process -Id $ProcessId
 if ($screenTextProcess.ProcessName -ne 'fastshot') { throw 'This probe only targets FastShot.exe' }
-$screenTextWindow = $screenTextProcess.MainWindowHandle
+$screenTextWindow = [ScreenTextUiProbe]::Find($ProcessId)
 if ($screenTextWindow -eq 0) { throw 'Editor window not found' }
 [void][ScreenTextUiProbe]::SetForegroundWindow($screenTextWindow)
 $screenTextScale = [ScreenTextUiProbe]::GetDpiForWindow($screenTextWindow) / 96.0

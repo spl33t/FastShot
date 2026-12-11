@@ -1,10 +1,11 @@
 use crate::{
     capture_input::CaptureInput,
     document::{Alignment, Document, Fonts, Mark, MarkKind, TextNote},
-    native::{self, Capture, NativeWindow},
+    native::{Capture, NativeWindow},
     ocr,
     ocr_selection::TextSelection,
     overlay_layout as layout,
+    overlay_window::Presentation,
 };
 use ab_glyph::Font;
 use eframe::egui::{
@@ -285,7 +286,7 @@ pub struct ScreenText {
     finish_next_frame: bool,
     error: Option<String>,
     demo: bool,
-    startup_frames: u8,
+    presentation: Option<Presentation>,
     side_size: Vec2,
     action_size: Vec2,
     text_input_rect: Option<Rect>,
@@ -310,26 +311,21 @@ impl ScreenText {
         languages: Vec<ocr::OcrLanguage>,
         demo: bool,
         capture_input: CaptureInput,
-    ) -> Self {
+        owner: NativeWindow,
+    ) -> anyhow::Result<Self> {
         let ctx = &cc.egui_ctx;
         let handle = match cc.window_handle().expect("Overlay window").as_raw() {
             RawWindowHandle::Win32(handle) => handle.hwnd.get(),
             _ => unreachable!(),
         };
         let window = NativeWindow(handle);
-        let geometry = (
-            capture.x,
-            capture.y,
-            capture.image.width() as i32,
-            capture.image.height() as i32,
-        );
+        let presentation = Presentation::prepare(owner, window, &capture)?;
         let mut app = Self::create(ctx, capture, fonts, languages, demo, window);
         capture_input.attach(ctx);
         app.capture_input = Some(capture_input);
-        native::configure_overlay(window, geometry.0, geometry.1, geometry.2, geometry.3);
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        app
+        app.presentation = Some(presentation);
+        ctx.request_repaint();
+        Ok(app)
     }
 
     fn create(
@@ -412,7 +408,7 @@ impl ScreenText {
             finish_next_frame: false,
             error: None,
             demo,
-            startup_frames: 0,
+            presentation: None,
             side_size: Vec2::new(30.0, 214.0),
             action_size: Vec2::new(126.0, 30.0),
             text_input_rect: None,
@@ -1816,12 +1812,6 @@ impl ScreenText {
 
 impl ScreenText {
     fn ui(&mut self, ctx: &egui::Context) {
-        if (self.window.0 != 0 && native::enforce_overlay_style(self.window))
-            || self.startup_frames < 3
-        {
-            self.startup_frames = self.startup_frames.saturating_add(1);
-            ctx.request_repaint();
-        }
         if self.finish_next_frame {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
@@ -2019,6 +2009,9 @@ impl ScreenText {
                         self.error = None;
                     }
                 });
+        }
+        if let Some(presentation) = &self.presentation {
+            presentation.paint(ctx);
         }
     }
 }
