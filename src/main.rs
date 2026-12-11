@@ -133,6 +133,8 @@ fn run() -> Result<()> {
     let owner = host.window();
     let options = eframe::NativeOptions {
         viewport: host.viewport(&capture),
+        renderer: eframe::Renderer::Wgpu,
+        wgpu_options: overlay_window::renderer_options(),
         ..Default::default()
     };
     eframe::run_native(

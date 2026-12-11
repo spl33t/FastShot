@@ -461,6 +461,12 @@ impl ScreenText {
             ctx.request_repaint();
         }
     }
+    fn close(&self, ctx: &egui::Context) {
+        if let Some(presentation) = &self.presentation {
+            presentation.hide();
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
     fn save(&mut self, ctx: &egui::Context, screen: Rect) {
         let Some(image) = self.output(screen) else {
             return;
@@ -485,7 +491,7 @@ impl ScreenText {
         drop(suspended);
         if let Some(path) = path {
             match image.save_with_format(path.with_extension("png"), image::ImageFormat::Png) {
-                Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                Ok(()) => self.close(ctx),
                 Err(error) => self.error = Some(format!("Не удалось сохранить: {error}")),
             }
         }
@@ -1305,7 +1311,7 @@ impl ScreenText {
                         }
                         if icon_button(ui, Icon::Close, false, "Закрыть захват").clicked()
                         {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            self.close(ctx);
                         }
                     });
                 });
@@ -1813,7 +1819,7 @@ impl ScreenText {
 impl ScreenText {
     fn ui(&mut self, ctx: &egui::Context) {
         if self.finish_next_frame {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            self.close(ctx);
             return;
         }
         let screen = ctx.content_rect();
@@ -1894,7 +1900,7 @@ impl ScreenText {
             // Before the crop is committed there is no editor to return to.
             // Cancel capture immediately, including an unfinished selection drag.
             if self.selection.is_none() || matches!(self.drag, Some(Drag::Select(_))) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                self.close(ctx);
                 return;
             }
             if self.tool != Tool::Move
@@ -1915,7 +1921,7 @@ impl ScreenText {
                 egui::Popup::close_all(ctx);
                 ctx.request_repaint();
             } else {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                self.close(ctx);
                 return;
             }
         }
@@ -2019,6 +2025,12 @@ impl ScreenText {
 impl eframe::App for ScreenText {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.ui(ctx);
+    }
+
+    fn on_exit(&mut self) {
+        if let Some(presentation) = &self.presentation {
+            presentation.hide();
+        }
     }
 }
 

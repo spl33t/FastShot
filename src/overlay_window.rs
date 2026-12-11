@@ -1,6 +1,6 @@
 use crate::native::{Capture, NativeWindow};
 use anyhow::{Context, Result};
-use eframe::{egui, egui_glow};
+use eframe::{egui, egui_wgpu};
 use std::{
     mem::size_of,
     sync::{
@@ -10,7 +10,7 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+        Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM},
         Graphics::Dwm::{
             DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmSetWindowAttribute,
         },
@@ -32,6 +32,7 @@ unsafe extern "system" fn host_proc(owner: HWND, message: u32, wp: WPARAM, lp: L
             let target = HWND(wp.0 as *mut std::ffi::c_void);
             if IsWindow(Some(target)).as_bool()
                 && GetWindow(target, GW_OWNER).is_ok_and(|value| value == owner)
+                && GetPropW(target, w!("FastShot.Closing")).is_invalid()
             {
                 // This posted message is dispatched after the renderer has
                 // submitted the frame and returned to the native message loop.
@@ -164,28 +165,88 @@ impl Presentation {
         if self.posted.load(Ordering::Acquire) {
             return;
         }
-        let presentation = self.clone();
         ctx.layer_painter(egui::LayerId::new(
             egui::Order::Tooltip,
             egui::Id::new("present-capture"),
         ))
-        .add(egui::PaintCallback {
-            rect: ctx.content_rect(),
-            callback: Arc::new(egui_glow::CallbackFn::new(move |_, _| {
-                if !presentation.posted.swap(true, Ordering::AcqRel) {
-                    let result = unsafe {
-                        PostMessageW(
-                            Some(HWND(presentation.owner.0 as *mut _)),
-                            PRESENT_FRAME,
-                            WPARAM(presentation.window.0 as usize),
-                            LPARAM(0),
-                        )
-                    };
-                    if result.is_err() {
-                        presentation.posted.store(false, Ordering::Release);
-                    }
-                }
-            })),
-        });
+        .add(egui_wgpu::Callback::new_paint_callback(
+            ctx.content_rect(),
+            PresentPaint(self.clone()),
+        ));
+    }
+
+    /// Cloak before painting a closing frame or destroying the GPU surface.
+    /// Keep WS_VISIBLE until teardown: ShowWindow(SW_HIDE) can stall DXGI.
+    pub fn hide(&self) {
+        unsafe {
+            hide_window(HWND(self.window.0 as *mut _), HWND(self.owner.0 as *mut _));
+        }
+    }
+}
+
+unsafe fn hide_window(hwnd: HWND, owner: HWND) {
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return;
+        }
+        let _ = SetPropW(hwnd, w!("FastShot.Closing"), Some(HANDLE(owner.0)));
+        let cloak = 1_i32;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            (&cloak as *const i32).cast(),
+            size_of::<i32>() as u32,
+        );
+        let _ = DwmFlush();
+    }
+}
+
+struct PresentPaint(Presentation);
+impl egui_wgpu::CallbackTrait for PresentPaint {
+    fn paint(
+        &self,
+        _info: egui::PaintCallbackInfo,
+        _pass: &mut wgpu::RenderPass<'static>,
+        _resources: &egui_wgpu::CallbackResources,
+    ) {
+        let presentation = &self.0;
+        if !presentation.posted.swap(true, Ordering::AcqRel) {
+            let result = unsafe {
+                PostMessageW(
+                    Some(HWND(presentation.owner.0 as *mut _)),
+                    PRESENT_FRAME,
+                    WPARAM(presentation.window.0 as usize),
+                    LPARAM(0),
+                )
+            };
+            if result.is_err() {
+                presentation.posted.store(false, Ordering::Release);
+            }
+        }
+    }
+}
+
+pub fn renderer_options() -> egui_wgpu::WgpuConfiguration {
+    egui_wgpu::WgpuConfiguration {
+        wgpu_setup: egui_wgpu::WgpuSetupCreateNew {
+            instance_descriptor: wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::DX12,
+                backend_options: wgpu::BackendOptions {
+                    dx12: wgpu::Dx12BackendOptions {
+                        // Use the compiler shipped with Windows; no runtime download.
+                        shader_compiler: wgpu::Dx12Compiler::Fxc,
+                        // A composition swapchain cannot switch the monitor into
+                        // exclusive fullscreen when the borderless window is shown.
+                        presentation_system: wgpu_types::Dx12SwapchainKind::DxgiFromVisual,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .into(),
+        ..Default::default()
     }
 }
