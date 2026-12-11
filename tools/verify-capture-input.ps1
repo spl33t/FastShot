@@ -13,6 +13,8 @@ public static class CaptureInputProbe {
  [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern int GetClassNameW(IntPtr window,StringBuilder text,int length);
  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
+ [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
+ [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr window,int attribute,out int value,int size);
  [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr window,uint message,IntPtr wp,IntPtr lp);
  [DllImport("user32.dll")] public static extern void keybd_event(byte key,byte scan,uint flags,UIntPtr extra);
  [DllImport("user32.dll")] public static extern bool RegisterHotKey(IntPtr window,int id,uint modifiers,uint key);
@@ -21,6 +23,7 @@ public static class CaptureInputProbe {
  public static bool EscapeAvailable(){bool ok=RegisterHotKey(IntPtr.Zero,29001,0x4000,0x1b);if(ok)UnregisterHotKey(IntPtr.Zero,29001);return ok;}
  public static uint Owner(IntPtr window){uint process;GetWindowThreadProcessId(window,out process);return process;}
  public static string Class(IntPtr window){var text=new StringBuilder(256);GetClassNameW(window,text,256);return text.ToString();}
+ public static bool Presented(IntPtr window){int cloak;return IsWindowVisible(window)&&DwmGetWindowAttribute(window,14,out cloak,4)==0&&cloak==0;}
  public static IntPtr Find(uint wanted){IntPtr found=IntPtr.Zero;EnumWindows((window,p)=>{if(Owner(window)==wanted){var text=new StringBuilder(256);GetWindowTextW(window,text,256);if(text.ToString()=="FastShot"){found=window;return false;}}return true;},IntPtr.Zero);return found;}
 }
 '@
@@ -47,7 +50,7 @@ function Start-CaptureInput([string]$Argument) {
     Wait-CaptureInput {
         if ($captureInputProcess.HasExited) { throw 'Capture exited before its window was ready' }
         $script:captureInputWindow = [CaptureInputProbe]::Find($captureInputProcess.Id)
-        $captureInputWindow -ne [IntPtr]::Zero
+        $captureInputWindow -ne [IntPtr]::Zero -and [CaptureInputProbe]::Presented($captureInputWindow)
     } 'Capture window did not appear'
     Start-Sleep -Milliseconds 150
 }
