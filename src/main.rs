@@ -17,6 +17,7 @@ mod settings_window;
 mod stroke_preview;
 mod translation;
 mod updates;
+mod window_stack;
 
 use anyhow::{Context, Result, bail};
 use document::{Document, Fonts, TextNote};
@@ -121,6 +122,26 @@ fn run() -> Result<()> {
                 .as_ref(),
         );
     }
+    if arguments.first().map(String::as_str) == Some("--rollback-update") {
+        return updates::rollback_update(
+            arguments
+                .get(1)
+                .context("Не указан файл восстановления")?
+                .as_ref(),
+            arguments
+                .get(2)
+                .context("Не указан прежний процесс")?
+                .parse()?,
+        );
+    }
+    if arguments.first().map(String::as_str) == Some("--update-trial") {
+        updates::prepare_trial(
+            arguments
+                .get(1)
+                .context("Не указана папка обновления")?
+                .into(),
+        )?;
+    }
     if arguments.first().map(String::as_str) == Some("--cleanup-update") {
         updates::cleanup_after_restart(
             arguments
@@ -167,7 +188,13 @@ fn run() -> Result<()> {
         return native::quick_capture(&settings);
     }
     if !demo && !capture_mode && !detach && !smoke {
-        return native::run_tray(settings);
+        return native::run_tray(
+            settings,
+            !matches!(
+                arguments.first().map(String::as_str),
+                Some("--cleanup-update" | "--update-trial")
+            ),
+        );
     }
     let _ocr_runtime = ocr::Runtime::new()?;
     if arguments.iter().any(|argument| argument == "--smoke-check") {
@@ -223,6 +250,8 @@ fn main() {
                     | "--translation-smoke-check"
                     | "--update-smoke-check"
                     | "--apply-update"
+                    | "--rollback-update"
+                    | "--update-trial"
             )
         }) {
             eprintln!("{error:#}");

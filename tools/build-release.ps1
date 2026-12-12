@@ -57,11 +57,25 @@ General: start with Windows, screenshot folder, autosave and its timing.
 Hotkeys: customize capture and editor shortcuts. Ctrl+O opens OCR/QR by default.
 Updates: check GitHub releases, install manually and read the release changelog.
 Automatic updates are enabled by default; disable them in Settings if preferred.
-The app verifies SHA-256, waits for captures and settings to close, then restarts.
+Updates download in the background, survive exit and install on the next launch.
+The app verifies SHA-256 again before installing. It never restarts automatically
+while you are working. Update and restart now in Settings applies it immediately
+after any active capture finishes.
+Damaged and abandoned update files are cleaned automatically. Three failed
+downloads pause automatic retries of that file; a fixed release or manual retry
+is still supported.
+The previous EXE is kept until the new tray starts and stays alive for
+10 seconds. An early crash restores the previous version and blocks automatic
+retries of that release file. Interrupted verification is recovered next launch.
+An occupied shortcut does not fail startup or roll back an update. The tray and
+free shortcuts keep working; Settings shows the conflict. Missing shortcuts are
+retried every five seconds without replacing another app's registration.
 Keep FastShot.exe in a folder writable by your user account for in-place updates.
 Pen and highlighter show a brush outline matching the actual stroke thickness.
 Draw on screen in the tray menu starts live annotation mode (also --detach).
 The Detach button switches between a frozen screenshot and the live desktop.
+The canvas and tools restore their position above other normal topmost windows,
+including floating video windows, without polling or stealing keyboard focus.
 In live mode the first tool controls underlying windows; choose a brush to draw.
 Saving captures the current desktop without the floating toolbar.
 

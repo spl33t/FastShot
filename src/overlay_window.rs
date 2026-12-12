@@ -42,7 +42,9 @@ unsafe extern "system" fn overlay_proc(
             // Keep the overlay a tool window so Chromium does not treat its
             // transparent desktop-sized surface as an opaque occluding window.
             let styles = &mut *(lp.0 as *mut STYLESTRUCT);
-            styles.styleNew |= WS_EX_TOOLWINDOW.0;
+            styles.styleNew |= WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0;
+        } else if message == WM_WINDOWPOSCHANGED || (message == WM_ENABLE && wp.0 != 0) {
+            crate::window_stack::request();
         } else if message == WM_NCDESTROY {
             let _ = RemoveWindowSubclass(window, Some(overlay_proc), TOOL_WINDOW_SUBCLASS);
         }
@@ -52,10 +54,17 @@ unsafe extern "system" fn overlay_proc(
 
 /// A hidden owner keeps the capture out of the taskbar and Alt+Tab without
 /// modifying the renderer's window styles every time its state changes.
-pub struct OverlayHost(NativeWindow);
+pub struct OverlayHost {
+    window: NativeWindow,
+    stack: crate::window_stack::Guard,
+}
 
 unsafe extern "system" fn host_proc(owner: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
+        if message == crate::window_stack::REASSERT {
+            crate::window_stack::dispatch(owner);
+            return LRESULT(0);
+        }
         if message == PRESENT_FRAME {
             let target = HWND(wp.0 as *mut std::ffi::c_void);
             if IsWindow(Some(target)).as_bool()
@@ -65,6 +74,7 @@ unsafe extern "system" fn host_proc(owner: HWND, message: u32, wp: WPARAM, lp: L
                 // This posted message is dispatched after the renderer has
                 // submitted the frame and returned to the native message loop.
                 let _ = DwmFlush();
+                crate::window_stack::enforce(owner, true);
                 let cloak = 0_i32;
                 if DwmSetWindowAttribute(
                     target,
@@ -111,16 +121,26 @@ impl OverlayHost {
                 None,
             )
             .context("Не удалось подготовить окно захвата")?;
-            Ok(Self(NativeWindow(hwnd.0 as isize)))
+            let stack = match crate::window_stack::Guard::new(hwnd) {
+                Ok(stack) => stack,
+                Err(error) => {
+                    let _ = DestroyWindow(hwnd);
+                    return Err(error);
+                }
+            };
+            Ok(Self {
+                window: NativeWindow(hwnd.0 as isize),
+                stack,
+            })
         }
     }
 
     pub fn window(&self) -> NativeWindow {
-        self.0
+        self.window
     }
 
     pub fn viewport(&self, capture: &Capture) -> egui::ViewportBuilder {
-        let scale = unsafe { GetDpiForWindow(HWND(self.0.0 as *mut _)) }.max(96) as f32 / 96.0;
+        let scale = unsafe { GetDpiForWindow(HWND(self.window.0 as *mut _)) }.max(96) as f32 / 96.0;
         egui::ViewportBuilder::default()
             .with_title("FastShot")
             .with_position([capture.x as f32 / scale, capture.y as f32 / scale])
@@ -141,8 +161,9 @@ impl OverlayHost {
 
 impl Drop for OverlayHost {
     fn drop(&mut self) {
+        self.stack.stop();
         unsafe {
-            let _ = DestroyWindow(HWND(self.0.0 as *mut _));
+            let _ = DestroyWindow(HWND(self.window.0 as *mut _));
         }
     }
 }
@@ -196,6 +217,7 @@ impl Presentation {
             let _ = EnumWindows(Some(find), LPARAM((&mut state as *mut Find) as isize));
             if let Some(window) = state.found {
                 self.palette.store(window.0 as isize, Ordering::Relaxed);
+                crate::window_stack::remember_palette(root, window);
                 if GetWindow(window, GW_OWNER).ok() != Some(root) {
                     SetWindowLongPtrW(window, GWLP_HWNDPARENT, root.0 as isize);
                     let _ = SetWindowPos(
@@ -251,6 +273,7 @@ impl Presentation {
                         );
                     }
                     let _ = DwmFlush();
+                    crate::window_stack::request();
                 }
             }
         }
@@ -299,6 +322,7 @@ impl Presentation {
     }
 
     pub fn focus_drawing(&self, drawing: bool) {
+        crate::window_stack::request();
         unsafe {
             let root = HWND(self.window.0 as *mut _);
             if drawing {
@@ -354,6 +378,7 @@ impl Presentation {
                 size_of::<i32>() as u32,
             )?;
             SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, owner.0);
+            crate::window_stack::bind(HWND(owner.0 as *mut _), hwnd)?;
             SetWindowPos(
                 hwnd,
                 Some(HWND_TOPMOST),
@@ -438,12 +463,24 @@ impl egui_wgpu::CallbackTrait for PresentPaint {
 }
 
 pub fn renderer_options() -> egui_wgpu::WgpuConfiguration {
+    let default_descriptor = egui_wgpu::WgpuSetupCreateNew::default().device_descriptor;
     egui_wgpu::WgpuConfiguration {
         // DX12 supports Mailbox: present the newest frame to the compositor
         // without letting stale pointer positions accumulate in a FIFO queue.
         present_mode: wgpu::PresentMode::Mailbox,
         desired_maximum_frame_latency: Some(1),
         wgpu_setup: egui_wgpu::WgpuSetupCreateNew {
+            power_preference: wgpu::PowerPreference::LowPower,
+            device_descriptor: Arc::new(move |adapter| {
+                let mut descriptor = default_descriptor(adapter);
+                // DX12's performance preset reserves 256/64 MiB allocation
+                // blocks. A screenshot editor needs much smaller pools.
+                descriptor.memory_hints = wgpu::MemoryHints::MemoryUsage;
+                // The DX12 default also allocates a million binding slots up
+                // front. 65K leaves room for tens of thousands of layer textures.
+                descriptor.required_limits.max_non_sampler_bindings = 65_536;
+                descriptor
+            }),
             instance_descriptor: wgpu::InstanceDescriptor {
                 backends: wgpu::Backends::DX12,
                 backend_options: wgpu::BackendOptions {

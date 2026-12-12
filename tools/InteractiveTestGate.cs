@@ -21,6 +21,8 @@ namespace FastShot.Testing
         [DllImport("user32.dll", SetLastError = true)] static extern bool SetWindowDisplayAffinity(IntPtr window, uint affinity);
         [DllImport("user32.dll", SetLastError = true)] static extern bool GetWindowDisplayAffinity(IntPtr window, out uint affinity);
         [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int w, int h, uint flags);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool SetPropW(IntPtr window, string name, IntPtr value);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr RemovePropW(IntPtr window, string name);
         protected override bool ShowWithoutActivation { get { return true; } }
         public RunWindow(InteractiveTestSession owner)
         {
@@ -59,6 +61,8 @@ namespace FastShot.Testing
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
+            if (!SetPropW(Handle, "FastShot.InteractiveTestController", new IntPtr(1)))
+                throw new InvalidOperationException("Не удалось отметить видимый контроллер тестов.");
             var area = Screen.PrimaryScreen.WorkingArea;
             Location = new Point(area.Left + 8, area.Bottom - Height - 8);
             uint affinity;
@@ -77,7 +81,7 @@ namespace FastShot.Testing
         }
         protected override void Dispose(bool disposing)
         {
-            if (disposing) { timer.Dispose(); if (hotkey != 0) UnregisterHotKey(Handle, hotkey); }
+            if (disposing) { timer.Dispose(); if (hotkey != 0) UnregisterHotKey(Handle, hotkey); if (IsHandleCreated) RemovePropW(Handle, "FastShot.InteractiveTestController"); }
             base.Dispose(disposing);
         }
     }

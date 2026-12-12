@@ -36,6 +36,7 @@ const RELEASES: usize = 43;
 const UPDATE_STATUS: usize = 44;
 const RELEASE_NOTES: usize = 45;
 const RELEASE_TITLE: usize = 46;
+const HOTKEY_NOTICE: usize = 47;
 const UPDATES_TIMER: usize = 0xf502;
 
 struct Control {
@@ -57,6 +58,7 @@ struct Window {
     updater: Option<Manager>,
     updates_loaded: bool,
     update_display: String,
+    hotkey_notice: String,
 }
 
 impl Window {
@@ -269,7 +271,7 @@ impl Window {
         )?;
         self.add(
             w!("BUTTON"),
-            "Автоматически скачивать и устанавливать обновления",
+            "Скачивать обновления в фоне и устанавливать при следующем запуске",
             WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
             AUTO_UPDATE,
             [30, 78, 625, 25],
@@ -285,7 +287,7 @@ impl Window {
         )?;
         for (id, title, y) in [
             (CHECK_UPDATE, "Проверить обновления", 190),
-            (INSTALL_UPDATE, "Обновить и перезапустить", 228),
+            (INSTALL_UPDATE, "Обновить и перезапустить сейчас", 228),
             (RELEASES, "Релизы на GitHub", 266),
         ] {
             self.add(
@@ -316,21 +318,30 @@ impl Window {
             [300, 138, 355, 166],
             Some(2),
         )?;
-        self.label("Проверка при запуске и каждые 6 часов. Установка ждёт завершения захвата; автообновление — также закрытия настроек.", [30, 316, 625, 34], 2)?;
-        self.button("По умолчанию", DEFAULTS, [12, 378, 136, 28])?;
-        self.button("Сохранить", SAVE, [365, 378, 100, 28])?;
-        self.button("Отмена", CANCEL, [473, 378, 95, 28])?;
-        self.button("Применить", APPLY, [576, 378, 102, 28])?;
+        self.label("Загрузка идёт в фоне. Обновление применяется при следующем запуске FastShot. Для установки сейчас нажмите кнопку перезапуска.", [30, 316, 625, 34], 2)?;
+        self.add(
+            w!("STATIC"),
+            "",
+            WINDOW_STYLE(0),
+            HOTKEY_NOTICE,
+            [12, 365, 666, 38],
+            None,
+        )?;
+        self.button("По умолчанию", DEFAULTS, [12, 418, 136, 28])?;
+        self.button("Сохранить", SAVE, [365, 418, 100, 28])?;
+        self.button("Отмена", CANCEL, [473, 418, 95, 28])?;
+        self.button("Применить", APPLY, [576, 418, 102, 28])?;
         self.status = self.add(
             w!("STATIC"),
             "",
             WINDOW_STYLE(0),
             0,
-            [160, 381, 195, 22],
+            [160, 421, 195, 22],
             None,
         )?;
         self.set_values();
         self.poll_updates();
+        self.poll_hotkeys();
         self.layout()?;
         self.show_page();
         Ok(())
@@ -435,7 +446,7 @@ impl Window {
             settings::enable_startup(settings.autostart).and_then(|_| settings.save())
         {
             let restored_startup = settings::set_startup_command(old_startup.as_deref());
-            let restored_hotkey = native::change_capture_hotkeys(self.window, &previous);
+            let restored_hotkey = native::restore_capture_hotkeys(&previous);
             restored_startup.context(format!("{error:#}. Не удалось восстановить автозапуск"))?;
             restored_hotkey.context(format!(
                 "{error:#}. Не удалось восстановить сочетание клавиш"
@@ -464,6 +475,22 @@ impl Window {
                     );
                 }
             }
+        }
+        self.arm_timer();
+    }
+
+    fn arm_timer(&self) {
+        let mut delay = if self.page == 2 { 500 } else { 5000 };
+        if let Some(updater) = &self.updater {
+            delay = delay.min(
+                updater
+                    .poll_interval(self.settings.auto_update)
+                    .as_millis()
+                    .clamp(1, u32::MAX as u128) as u32,
+            );
+        }
+        unsafe {
+            SetTimer(Some(self.window), UPDATES_TIMER, delay, None);
         }
     }
 
@@ -500,14 +527,15 @@ impl Window {
             }
         }
         self.poll_updates();
+        self.arm_timer();
         Ok(())
     }
 
     fn poll_updates(&mut self) {
         if let Some(updater) = &mut self.updater {
-            updater.tick(false);
-            if updater.ready(false, false, true) {
-                match updater.launch(vec![std::process::id()], true) {
+            updater.tick(self.settings.auto_update);
+            if updater.ready_for_manual_install(false) {
+                match updater.launch_requested(vec![std::process::id()], true) {
                     Ok(()) => {
                         unsafe {
                             let _ = DestroyWindow(self.window);
@@ -548,6 +576,24 @@ impl Window {
                 );
                 let _ =
                     SetWindowTextW(self.control(RELEASE_NOTES), &HSTRING::from(release.notes()));
+            }
+        }
+    }
+
+    fn poll_hotkeys(&mut self) {
+        let message = native::unavailable_capture_hotkeys().map(|missing| {
+            let labels: Vec<_> = [Action::Capture, Action::CaptureScreen].into_iter()
+                .zip(missing).filter(|(_, unavailable)| *unavailable).map(|(action, _)| self.settings.binding(action).label()).collect();
+            if labels.is_empty() { String::new() }
+            else { format!("Недоступные сочетания: {}. Захват работает через меню трея. Измените клавиши на вкладке «Горячие клавиши».", labels.join(", ")) }
+        }).unwrap_or_default();
+        if message != self.hotkey_notice {
+            self.hotkey_notice = message;
+            unsafe {
+                let _ = SetWindowTextW(
+                    self.control(HOTKEY_NOTICE),
+                    &HSTRING::from(&self.hotkey_notice),
+                );
             }
         }
     }
@@ -602,7 +648,11 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wp: WPARAM, lp: 
         let state = &mut *pointer;
         match message {
             WM_TIMER if wp.0 == UPDATES_TIMER => {
-                state.poll_updates();
+                if state.page == 2 || state.updater.is_some() {
+                    state.poll_updates();
+                }
+                state.poll_hotkeys();
+                state.arm_timer();
                 LRESULT(0)
             }
             native::UPDATE_EXIT => {
@@ -772,6 +822,7 @@ pub fn run() -> Result<()> {
             },
             updates_loaded: false,
             update_display: String::new(),
+            hotkey_notice: String::new(),
         });
         let class = WNDCLASSW {
             lpfnWndProc: Some(procedure),
@@ -785,7 +836,7 @@ pub fn run() -> Result<()> {
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
         let mut rect = RECT {
             right: state.scaled(690),
-            bottom: state.scaled(420),
+            bottom: state.scaled(460),
             ..Default::default()
         };
         AdjustWindowRectExForDpi(
@@ -812,7 +863,7 @@ pub fn run() -> Result<()> {
         state.window = window;
         state.dpi = GetDpiForWindow(window) as i32;
         state.create_controls()?;
-        SetTimer(Some(window), UPDATES_TIMER, 500, None);
+        state.arm_timer();
         let _ = ShowWindow(window, SW_SHOWNORMAL);
         let _ = SetForegroundWindow(window);
         let mut message = MSG::default();

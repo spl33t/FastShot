@@ -11,6 +11,7 @@ use std::{
     os::windows::process::CommandExt,
     process::{Child, Command},
     sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering},
+    time::{Duration, Instant},
 };
 use windows::{
     Win32::{
@@ -252,7 +253,10 @@ pub const CHANGE_HOTKEY: u32 = WM_APP + 4;
 pub const COPY_NOTIFICATION: u32 = WM_APP + 5;
 pub const UPDATE_COMMAND: u32 = WM_APP + 6;
 pub const UPDATE_EXIT: u32 = WM_APP + 7;
+const QUERY_HOTKEYS: u32 = WM_APP + 8;
+const RESTORE_HOTKEYS: u32 = WM_APP + 9;
 const UPDATES_TIMER: usize = 0xf501;
+const HOTKEY_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const MENU_QUICK_CAPTURE: usize = 5;
 static HOOK_WINDOW: AtomicIsize = AtomicIsize::new(0);
 static F12_DOWN: AtomicBool = AtomicBool::new(false);
@@ -303,7 +307,6 @@ unsafe extern "system" fn keyboard_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LR
 
 pub struct HotkeyRegistration {
     window: HWND,
-    binding: Hotkey,
     hook: Option<HHOOK>,
     id: i32,
 }
@@ -334,12 +337,7 @@ impl HotkeyRegistration {
                         ));
                     }
                 };
-            Ok(Self {
-                window,
-                binding,
-                hook,
-                id,
-            })
+            Ok(Self { window, hook, id })
         }
     }
 }
@@ -399,6 +397,48 @@ pub fn change_capture_hotkeys(window: HWND, settings: &Settings) -> Result<()> {
     }
 }
 
+pub fn restore_capture_hotkeys(settings: &Settings) -> Result<()> {
+    if let Some(tray) = tray_window() {
+        let restored = unsafe {
+            SendMessageW(
+                tray,
+                RESTORE_HOTKEYS,
+                Some(WPARAM(settings.binding(Action::Capture).packed() as usize)),
+                Some(LPARAM(
+                    settings.binding(Action::CaptureScreen).packed() as isize
+                )),
+            )
+        };
+        if restored.0 == 0 {
+            bail!("Не удалось восстановить прежние настройки горячих клавиш");
+        }
+    }
+    Ok(())
+}
+
+pub fn unavailable_capture_hotkeys() -> Option<[bool; 2]> {
+    let tray = tray_window()?;
+    let mut result = 0usize;
+    let success = unsafe {
+        SendMessageTimeoutW(
+            tray,
+            QUERY_HOTKEYS,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            250,
+            Some(&mut result),
+        )
+    };
+    (success.0 != 0).then_some([result & 1 != 0, result & 2 != 0])
+}
+
+fn is_hotkey_conflict(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<windows::core::Error>()
+        .is_some_and(|error| error.code() == ERROR_HOTKEY_ALREADY_REGISTERED.to_hresult())
+}
+
 fn register_hotkeys(window: HWND, settings: &Settings) -> Result<[HotkeyRegistration; 2]> {
     Ok([
         HotkeyRegistration::new(window, 1, settings.binding(Action::Capture))?,
@@ -438,7 +478,9 @@ struct TrayState {
     settings_child: Option<Child>,
     quick_child: Option<Child>,
     settings: Settings,
-    hotkeys: Option<[HotkeyRegistration; 2]>,
+    hotkeys: [Option<HotkeyRegistration>; 2],
+    hotkey_bindings: [Hotkey; 2],
+    next_hotkey_retry: Instant,
     copy_notice: Option<crate::copy_notification::CopyNotification>,
     taskbar_message: u32,
     updater: Option<crate::updates::Manager>,
@@ -446,11 +488,77 @@ struct TrayState {
     done: bool,
 }
 impl TrayState {
+    fn arm_timer(&self, window: HWND) {
+        let mut delay = self
+            .updater
+            .as_ref()
+            .map_or(Duration::from_secs(30), |updater| {
+                updater.poll_interval(self.settings.auto_update)
+            });
+        if self.hotkey_mask() != 0 {
+            delay = delay.min(
+                self.next_hotkey_retry
+                    .saturating_duration_since(Instant::now()),
+            );
+        }
+        unsafe {
+            SetTimer(
+                Some(window),
+                UPDATES_TIMER,
+                delay.as_millis().clamp(1, u32::MAX as u128) as u32,
+                None,
+            );
+        }
+    }
+
+    fn hotkey_mask(&self) -> usize {
+        usize::from(self.hotkeys[0].is_none()) | (usize::from(self.hotkeys[1].is_none()) << 1)
+    }
+
+    fn activate_hotkeys(&mut self, window: HWND, bindings: [Hotkey; 2]) -> Result<()> {
+        drop(std::mem::take(&mut self.hotkeys));
+        self.hotkey_bindings = bindings;
+        self.next_hotkey_retry = Instant::now() + HOTKEY_RETRY_INTERVAL;
+        for (index, binding) in bindings.into_iter().enumerate() {
+            match HotkeyRegistration::new(window, index as i32 + 1, binding) {
+                Ok(registration) => self.hotkeys[index] = Some(registration),
+                Err(error) if is_hotkey_conflict(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        self.refresh_hotkey_tip();
+        Ok(())
+    }
+
+    fn refresh_hotkey_tip(&mut self) {
+        self.update_tip();
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &self.data);
+        }
+    }
+
+    fn retry_hotkeys(&mut self, window: HWND) {
+        if self.hotkey_mask() == 0 || Instant::now() < self.next_hotkey_retry {
+            return;
+        }
+        self.next_hotkey_retry = Instant::now() + HOTKEY_RETRY_INTERVAL;
+        let previous = self.hotkey_mask();
+        for (index, binding) in self.hotkey_bindings.into_iter().enumerate() {
+            if self.hotkeys[index].is_none() {
+                self.hotkeys[index] =
+                    HotkeyRegistration::new(window, index as i32 + 1, binding).ok();
+            }
+        }
+        if self.hotkey_mask() != previous {
+            self.refresh_hotkey_tip();
+        }
+    }
+
     fn poll_updates(&mut self) {
         if self.updater.is_none() {
             self.updater = crate::updates::Manager::new().ok().flatten();
         }
-        let auto_update = self.settings.auto_update && crate::updates::automatic_updates_allowed();
+        let auto_update = self.settings.auto_update;
         let capture_active = [&mut self.child, &mut self.quick_child]
             .into_iter()
             .any(|child| {
@@ -458,10 +566,6 @@ impl TrayState {
                     .as_mut()
                     .is_some_and(|child| !matches!(child.try_wait(), Ok(Some(_))))
             });
-        // Settings can also be opened directly with --settings, outside our children.
-        let settings_open = unsafe {
-            FindWindowW(w!("FastShotSettings"), w!("Настройки FastShot")).is_ok()
-        };
         let Some(updater) = &mut self.updater else {
             return;
         };
@@ -469,7 +573,7 @@ impl TrayState {
         if updater.status.phase == crate::updates::Phase::Error {
             self.update_settings = None;
         }
-        if updater.ready(auto_update, capture_active, settings_open) {
+        if updater.ready_for_manual_install(capture_active) {
             let mut parents = vec![std::process::id()];
             if let Some(window) = self.update_settings {
                 let mut pid = 0;
@@ -480,7 +584,7 @@ impl TrayState {
                     parents.push(pid);
                 }
             }
-            match updater.launch(parents, self.update_settings.is_some()) {
+            match updater.launch_requested(parents, self.update_settings.is_some()) {
                 Ok(()) => {
                     if let Some(window) = self.update_settings {
                         unsafe {
@@ -498,32 +602,26 @@ impl TrayState {
     }
 
     fn set_hotkeys(&mut self, window: HWND, settings: &Settings) -> Result<()> {
-        if self.hotkeys.as_ref().is_some_and(|hotkeys| {
-            hotkeys[0].binding == settings.binding(Action::Capture)
-                && hotkeys[1].binding == settings.binding(Action::CaptureScreen)
-        }) {
+        let bindings = [
+            settings.binding(Action::Capture),
+            settings.binding(Action::CaptureScreen),
+        ];
+        if self.hotkey_bindings == bindings {
             return Ok(());
         }
-        let previous = self.hotkeys.take().map(|hotkeys| {
-            let bindings = [hotkeys[0].binding, hotkeys[1].binding];
-            drop(hotkeys);
-            bindings
-        });
+        let previous = self.hotkey_bindings;
+        drop(std::mem::take(&mut self.hotkeys));
         match register_hotkeys(window, settings) {
             Ok(hotkey) => {
-                self.hotkeys = Some(hotkey);
+                self.hotkeys = hotkey.map(Some);
+                self.hotkey_bindings = bindings;
+                self.refresh_hotkey_tip();
                 Ok(())
             }
             Err(error) => {
-                if let Some(previous) = previous {
-                    let mut restored = settings.clone();
-                    restored.hotkeys.insert(Action::Capture, previous[0]);
-                    restored.hotkeys.insert(Action::CaptureScreen, previous[1]);
-                    self.hotkeys = Some(
-                        register_hotkeys(window, &restored)
-                            .context("Не удалось восстановить прежнюю горячую клавишу")?,
-                    );
-                }
+                self.activate_hotkeys(window, previous).context(format!(
+                    "{error:#}. Не удалось восстановить прежние сочетания"
+                ))?;
                 Err(error)
             }
         }
@@ -562,13 +660,15 @@ impl TrayState {
 
     fn update_tip(&mut self) {
         self.data.szTip.fill(0);
-        for (destination, source) in self.data.szTip.iter_mut().zip(
+        let tip = if self.hotkey_mask() != 0 {
+            "FastShot — горячая клавиша недоступна; захват и настройки в меню трея".into()
+        } else {
             format!(
                 "FastShot — {}",
                 self.settings.binding(Action::Capture).label()
             )
-            .encode_utf16(),
-        ) {
+        };
+        for (destination, source) in self.data.szTip.iter_mut().zip(tip.encode_utf16()) {
             *destination = source;
         }
     }
@@ -621,6 +721,7 @@ impl TrayState {
         }
     }
 }
+
 impl Drop for TrayState {
     fn drop(&mut self) {
         unsafe {
@@ -659,7 +760,10 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
         }
         match message {
             WM_TIMER if wp.0 == UPDATES_TIMER => {
+                state.retry_hotkeys(hwnd);
                 state.poll_updates();
+                let _ = crate::updates::report_tray_started();
+                state.arm_timer(hwnd);
                 LRESULT(0)
             }
             UPDATE_COMMAND => {
@@ -670,6 +774,8 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
                         state.update_settings = Some(HWND(lp.0 as *mut _));
                     }
                 }
+                // A user command wakes a tray whose next idle timer may be hours away.
+                SetTimer(Some(hwnd), UPDATES_TIMER, 1, None);
                 LRESULT(0)
             }
             CHANGE_HOTKEY => {
@@ -682,7 +788,16 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
                         .hotkeys
                         .insert(Action::CaptureScreen, Hotkey::unpack(lp.0 as u32));
                 }
-                LRESULT(isize::from(state.set_hotkeys(hwnd, &settings).is_ok()))
+                let changed = state.set_hotkeys(hwnd, &settings).is_ok();
+                state.arm_timer(hwnd);
+                LRESULT(isize::from(changed))
+            }
+            QUERY_HOTKEYS => LRESULT(state.hotkey_mask() as isize),
+            RESTORE_HOTKEYS => {
+                let bindings = [Hotkey::unpack(wp.0 as u32), Hotkey::unpack(lp.0 as u32)];
+                let restored = state.activate_hotkeys(hwnd, bindings).is_ok();
+                state.arm_timer(hwnd);
+                LRESULT(isize::from(restored))
             }
             COPY_NOTIFICATION => {
                 state.notify_copy(wp.0 != 0);
@@ -705,6 +820,7 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
                     Ok(()) => {}
                     Err(error) => show_error(&format!("Не удалось применить настройки: {error:#}")),
                 }
+                SetTimer(Some(hwnd), UPDATES_TIMER, 1, None);
                 LRESULT(0)
             }
             WM_COMMAND if wp.0 & 0xffff == MENU_SETTINGS => {
@@ -772,6 +888,7 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
                             }
                             if command == MENU_EXIT {
                                 state.done = true;
+                                PostQuitMessage(0);
                             }
                             if command == MENU_SETTINGS {
                                 state.open_settings();
@@ -791,6 +908,9 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
             }
             WM_CLOSE => {
                 state.done = true;
+                // SendMessage can invoke us inside GetMessage's wait. A flag
+                // alone does not release that wait when the tray timer sleeps.
+                PostQuitMessage(0);
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, message, wp, lp),
@@ -838,7 +958,7 @@ fn tray_icon() -> Result<HICON> {
     Ok(unsafe { CreateIcon(None, 32, 32, 1, 32, mask.as_ptr(), pixels.as_ptr())? })
 }
 
-pub fn run_tray(settings: Settings) -> Result<()> {
+pub fn run_tray(settings: Settings, apply_pending: bool) -> Result<()> {
     unsafe {
         let instance_key = Settings::instance_key()?;
         let mutex_name = if std::env::var_os("FASTSHOT_CONFIG_DIR").is_some() {
@@ -852,6 +972,33 @@ pub fn run_tray(settings: Settings) -> Result<()> {
             CloseHandle(mutex)?;
             return Ok(());
         }
+        if apply_pending {
+            match crate::updates::recover_interrupted_trial() {
+                Ok(true) => {
+                    CloseHandle(mutex)?;
+                    return Ok(());
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    eprintln!("Не удалось восстановить прежнюю версию: {error:#}");
+                }
+            }
+        }
+        let mut updater = crate::updates::Manager::new().ok().flatten();
+        if apply_pending
+            && settings.auto_update
+            && crate::updates::startup_updates_allowed()
+            && let Some(manager) = &mut updater
+        {
+            match manager.apply_pending_on_startup() {
+                Ok(true) => {
+                    CloseHandle(mutex)?;
+                    return Ok(());
+                }
+                Ok(false) => {}
+                Err(error) => manager.fail(format!("Не удалось установить обновление: {error:#}")),
+            }
+        }
         crate::settings::initialize_first_run(&settings)?;
         let instance = GetModuleHandleW(None)?;
         let icon = tray_icon()?;
@@ -861,11 +1008,16 @@ pub fn run_tray(settings: Settings) -> Result<()> {
             child: None,
             settings_child: None,
             quick_child: None,
+            hotkey_bindings: [
+                settings.binding(Action::Capture),
+                settings.binding(Action::CaptureScreen),
+            ],
             settings,
-            hotkeys: None,
+            hotkeys: [None, None],
+            next_hotkey_retry: Instant::now() + HOTKEY_RETRY_INTERVAL,
             copy_notice: None,
             taskbar_message: RegisterWindowMessageW(w!("TaskbarCreated")),
-            updater: crate::updates::Manager::new().ok().flatten(),
+            updater,
             update_settings: None,
             done: false,
         });
@@ -900,8 +1052,9 @@ pub fn run_tray(settings: Settings) -> Result<()> {
         if !Shell_NotifyIconW(NIM_ADD, &state.data).as_bool() {
             bail!("Не удалось добавить значок в трей")
         }
-        state.set_hotkeys(window, &state.settings.clone())?;
-        SetTimer(Some(window), UPDATES_TIMER, 500, None);
+        state.activate_hotkeys(window, state.hotkey_bindings)?;
+        // Report readiness from the message loop, then sleep until work is due.
+        SetTimer(Some(window), UPDATES_TIMER, 1, None);
         let mut message = MSG::default();
         loop {
             if state.done {
@@ -913,11 +1066,12 @@ pub fn run_tray(settings: Settings) -> Result<()> {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
-        drop(state.hotkeys.take());
+        drop(std::mem::take(&mut state.hotkeys));
         let _ = KillTimer(Some(window), UPDATES_TIMER);
         let _ = DestroyWindow(window);
         CloseHandle(mutex)?;
         drop(state);
+        crate::updates::report_clean_exit();
     }
     Ok(())
 }
@@ -926,5 +1080,23 @@ pub fn show_error(message: &str) {
     let text = windows::core::HSTRING::from(message);
     unsafe {
         let _ = MessageBoxW(None, &text, w!("FastShot"), MB_OK | MB_ICONERROR);
+    }
+}
+
+#[cfg(test)]
+mod hotkey_tests {
+    use super::*;
+
+    #[test]
+    fn occupied_shortcuts_are_recoverable_even_with_error_context() {
+        let error: anyhow::Error =
+            windows::core::Error::from_hresult(ERROR_HOTKEY_ALREADY_REGISTERED.to_hresult()).into();
+        assert!(is_hotkey_conflict(&error.context("Сочетание уже занято")));
+        let other: anyhow::Error =
+            windows::core::Error::from_hresult(ERROR_NOT_ENOUGH_MEMORY.to_hresult()).into();
+        assert!(!is_hotkey_conflict(&other));
+        assert!(!is_hotkey_conflict(&anyhow::anyhow!(
+            "application initialization failed"
+        )));
     }
 }
