@@ -55,6 +55,10 @@ No screenshots are uploaded to a remote service.
 Right-click the tray icon -> Settings for a native Windows preferences window.
 General: start with Windows, screenshot folder, autosave and its timing.
 Hotkeys: customize capture and editor shortcuts. Ctrl+O opens OCR/QR by default.
+Updates: check GitHub releases, install manually and read the release changelog.
+Automatic updates are enabled by default; disable them in Settings if preferred.
+The app verifies SHA-256, waits for captures and settings to close, then restarts.
+Keep FastShot.exe in a folder writable by your user account for in-place updates.
 Pen and highlighter show a brush outline matching the actual stroke thickness.
 Draw on screen in the tray menu starts live annotation mode (also --detach).
 The Detach button switches between a frozen screenshot and the live desktop.

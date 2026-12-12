@@ -16,6 +16,7 @@ mod settings;
 mod settings_window;
 mod stroke_preview;
 mod translation;
+mod updates;
 
 use anyhow::{Context, Result, bail};
 use document::{Document, Fonts, TextNote};
@@ -112,6 +113,28 @@ fn smoke_check() -> Result<()> {
 
 fn run() -> Result<()> {
     let arguments: Vec<_> = std::env::args().skip(1).collect();
+    if arguments.first().map(String::as_str) == Some("--apply-update") {
+        return updates::apply_update(
+            arguments
+                .get(1)
+                .context("Не указан файл обновления")?
+                .as_ref(),
+        );
+    }
+    if arguments.first().map(String::as_str) == Some("--cleanup-update") {
+        updates::cleanup_after_restart(
+            arguments
+                .get(1)
+                .context("Не указана папка обновления")?
+                .into(),
+        );
+    }
+    if arguments
+        .iter()
+        .any(|argument| argument == "--update-smoke-check")
+    {
+        return updates::smoke_check();
+    }
     if arguments
         .iter()
         .any(|argument| argument == "--translation-smoke-check")
@@ -196,7 +219,10 @@ fn main() {
         if std::env::args().any(|argument| {
             matches!(
                 argument.as_str(),
-                "--smoke-check" | "--translation-smoke-check"
+                "--smoke-check"
+                    | "--translation-smoke-check"
+                    | "--update-smoke-check"
+                    | "--apply-update"
             )
         }) {
             eprintln!("{error:#}");

@@ -24,9 +24,17 @@ public static class DetachProbe {
 
  public delegate bool Callback(IntPtr window,IntPtr parameter);
  [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X,Y; }
+ [StructLayout(LayoutKind.Sequential)] private struct MOUSEINPUT {public int X,Y;public uint Data,Flags,Time;public UIntPtr Extra;}
+ [StructLayout(LayoutKind.Explicit)] private struct INPUTDATA {[FieldOffset(0)]public MOUSEINPUT Mouse;}
+ [StructLayout(LayoutKind.Sequential)] private struct INPUT {public uint Type;public INPUTDATA Data;}
+ [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
+ [DllImport("user32.dll",SetLastError=true)] private static extern uint SendInput(uint count,INPUT[] input,int size);
  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left,Top,Right,Bottom; }
  [StructLayout(LayoutKind.Sequential)] private struct GUIINFO {public int Size;public uint Flags;public IntPtr Active,Focus,Capture,MenuOwner,MoveSize,Caret;public RECT CaretRect;}
  [DllImport("user32.dll")] private static extern bool GetGUIThreadInfo(uint thread,ref GUIINFO info);
+ [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(POINT point);
+ public static IntPtr MouseCapture(IntPtr window){uint process;uint thread=GetWindowThreadProcessId(window,out process);var info=new GUIINFO{Size=Marshal.SizeOf(typeof(GUIINFO))};if(!GetGUIThreadInfo(thread,ref info))throw new Exception("Cannot inspect mouse capture");return info.Capture;}
+ public static IntPtr WindowAt(int x,int y){return WindowFromPoint(new POINT{X=x,Y=y});}
  [StructLayout(LayoutKind.Sequential)] public struct CURSORINFO { public int Size,Flags; public IntPtr Cursor; public POINT Position; }
  [StructLayout(LayoutKind.Sequential)] public struct ICONINFO { public int IsIcon,HotX,HotY; public IntPtr Mask,Color; }
  [StructLayout(LayoutKind.Sequential)] public struct BITMAP { public int Type,Width,Height,WidthBytes; public ushort Planes,BitsPixel; public IntPtr Bits; }
@@ -82,7 +90,24 @@ public static class DetachProbe {
  public static void CheckIndependentCursor(IntPtr window){uint process;uint threadId=GetWindowThreadProcessId(window,out process);IntPtr thread=OpenThread(2,false,threadId);if(thread==IntPtr.Zero)throw new Exception("Cannot open test UI thread");bool suspended=false;try{var before=Cursor();if(SuspendThread(thread)==uint.MaxValue)throw new Exception("Cannot suspend test UI thread");suspended=true;for(int step=1;step<=8;step++){int x=500+step*8,y=300+step*3;SetCursorPos(x,y);Thread.Sleep(15);var after=Cursor();if((after.Flags&1)==0||after.Cursor!=before.Cursor||after.Position.X!=x||after.Position.Y!=y)throw new Exception("Native brush cursor did not track the pointer while UI was stalled");}}finally{if(suspended)ResumeThread(thread);CloseHandle(thread);}}
  public static void Click(int x,int y){Move(x,y);Thread.Sleep(60);mouse_event(2,0,0,0,UIntPtr.Zero);Thread.Sleep(40);mouse_event(4,0,0,0,UIntPtr.Zero);}
  public static POINT PalettePoint(IntPtr window,int x,int y){double scale=GetDpiForWindow(window)/96.0;POINT point=new POINT{X=(int)(x*scale),Y=(int)(y*scale)};ClientToScreen(window,ref point);return point;}
- public static void PaletteClick(IntPtr window,int x,int y){var point=PalettePoint(window,x,y);Click(point.X,point.Y);}
+ private static void MoveUncoalesced(int x,int y){
+  using(var permit=InputPermit(false)){
+   CheckInput();int left=GetSystemMetrics(76),top=GetSystemMetrics(77),width=GetSystemMetrics(78),height=GetSystemMetrics(79);
+   int absoluteX=(int)Math.Max(0,Math.Min(65535,((2L*(x-left)+1)*65536)/(2L*width)));
+   int absoluteY=(int)Math.Max(0,Math.Min(65535,((2L*(y-top)+1)*65536)/(2L*height)));
+   var input=new INPUT{Data=new INPUTDATA{Mouse=new MOUSEINPUT{X=absoluteX,Y=absoluteY,Flags=0xe001,Extra=new UIntPtr(0x46535431u)}}};
+   if(SendInput(1,new[]{input},Marshal.SizeOf(typeof(INPUT)))!=1)throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+  }
+ }
+ public static void PaletteClick(IntPtr window,int x,int y){
+  var point=PalettePoint(window,x,y);var start=Cursor().Position;
+  // Follow a physical pointer path. Teleporting to the previous client position
+  // can suppress winit's CursorMoved after CursorLeft, leaving egui without a position.
+  var approach=new POINT{X=point.X+(start.X>point.X?4:-4),Y=point.Y+(start.Y>point.Y?4:-4)};
+  for(int step=1;step<=8;step++){MoveUncoalesced(start.X+(approach.X-start.X)*step/8,start.Y+(approach.Y-start.Y)*step/8);Thread.Sleep(8);}
+  MoveUncoalesced(point.X,point.Y);
+  Click(point.X,point.Y);
+ }
  public static void Drag(int x,int y,int endX,int endY){Move(x,y);Thread.Sleep(50);mouse_event(2,0,0,0,UIntPtr.Zero);try{for(int step=1;step<=20;step++){Move(x+(endX-x)*step/20,y+(endY-y)*step/20);Thread.Sleep(12);}}finally{mouse_event(4,0,0,0,UIntPtr.Zero);}}
  public sealed class WindowDragEvidence {public POINT PointerAtStart,PointerAtEnd;public RECT WindowAtStart;public int ExpectedLeft,ExpectedTop;}
  public static WindowDragEvidence LastWindowDrag;
@@ -154,13 +179,14 @@ Invoke-InteractiveScenario $taskInteractiveSession 'Detach: рисование, 
     $taskColor=[DetachProbe]::Pixel(350,200)
     if (-not (($taskColor.R -eq 170 -and $taskColor.B -eq 160) -or ($taskColor.R -eq 20 -and $taskColor.B -eq 210))) { throw 'Transparent canvas does not show the synthetic app underneath' }
     Write-Output 'Transparent overlay shows the live, animated application: OK'
+    [DetachProbe]::PaletteClick($taskPalette,65,19)
     [DetachProbe]::Move(500,300)
     Start-Sleep -Milliseconds 180
     $taskPenSize=[DetachProbe]::BrushSize()
     $taskPenCursor=[DetachProbe]::Cursor().Cursor
     [DetachProbe]::CheckIndependentCursor($taskWindow)
     Write-Output 'Visible native brush cursor tracks movement while the UI thread is suspended: OK'
-    [DetachProbe]::PaletteClick($taskPalette,134,19)
+    [DetachProbe]::PaletteClick($taskPalette,157,19)
     Start-Sleep -Milliseconds 120
     if ([DetachProbe]::Cursor().Cursor -eq $taskPenCursor -or ([DetachProbe]::Cursor().Flags -band 1) -eq 0) { throw 'Floating controls did not restore a visible regular cursor' }
     [DetachProbe]::Move(500,300)
@@ -171,10 +197,10 @@ Invoke-InteractiveScenario $taskInteractiveSession 'Detach: рисование, 
     Start-Sleep -Milliseconds 180
     $taskMarker=[DetachProbe]::Pixel(400,420)
     if ($taskMarker.R -lt 200 -or $taskMarker.G -gt 230) { throw 'Highlighter did not paint above the live app' }
-    [DetachProbe]::PaletteClick($taskPalette,19,19)
+    [DetachProbe]::PaletteClick($taskPalette,15,15)
     Start-Sleep -Milliseconds 250
     [DetachProbe]::Screenshot((Join-Path $taskOutput 'after-move.png'))
-    Wait-Until { ([DetachProbe]::GetWindowLongPtrW($taskWindow,-20).ToInt64() -band 0x20) -ne 0 } 'Move enables mouse passthrough'
+    Wait-Until { ([DetachProbe]::GetWindowLongPtrW($taskWindow,-20).ToInt64() -band 0x20) -ne 0 } 'Pointer enables mouse passthrough'
     [DetachProbe]::Click(130,92)
     Wait-Until { [DetachProbe]::Clicks -eq 1 } 'underlying button receives the click'
     [DetachProbe]::Escape()
@@ -183,11 +209,11 @@ Invoke-InteractiveScenario $taskInteractiveSession 'Detach: рисование, 
     Start-Sleep -Milliseconds 150
     $taskRect=New-Object DetachProbe+RECT
     [void][DetachProbe]::GetWindowRect([DetachProbe]::FixtureWindow,[ref]$taskRect)
-    if ($taskRect.Left -lt 30 -or $taskRect.Top -lt 20) { throw 'Move did not allow dragging the underlying window' }
+    if ($taskRect.Left -lt 30 -or $taskRect.Top -lt 20) { throw 'Pointer did not allow dragging the underlying window' }
     [void][DetachProbe]::SetWindowPos([DetachProbe]::FixtureWindow,[IntPtr]::Zero,0,0,1040,620,0x14)
     [DetachProbe]::Screenshot((Join-Path $taskOutput 'live-move.png'))
-    Write-Output 'First tool controls underlying windows, clicks, dragging and Escape: OK'
-    [DetachProbe]::PaletteClick($taskPalette,42,19)
+    Write-Output 'Separate pointer tool controls underlying windows, clicks, dragging and Escape: OK'
+    [DetachProbe]::PaletteClick($taskPalette,65,19)
     Wait-Until { ([DetachProbe]::GetWindowLongPtrW($taskWindow,-20).ToInt64() -band 0x20) -eq 0 } 'brush re-enables drawing'
     [DetachProbe]::FinalFrame()
     Start-Sleep -Milliseconds 180
@@ -216,6 +242,7 @@ Invoke-InteractiveScenario $taskInteractiveSession 'Detach: рисование, 
     $taskWindow=[DetachProbe]::Find($taskProcess.Id,$false)
     $taskPalette=[DetachProbe]::Find($taskProcess.Id,$true)
     Start-Sleep -Milliseconds 250
+    [DetachProbe]::PaletteClick($taskPalette,65,19)
     [DetachProbe]::PaletteClick($taskPalette,19,43)
     Start-Sleep -Milliseconds 250
     if ([DetachProbe]::Find($taskProcess.Id,$true) -ne $taskPalette) { throw 'Freezing replaced or closed the shared palette' }

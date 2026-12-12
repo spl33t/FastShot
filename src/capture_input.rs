@@ -166,7 +166,7 @@ impl CaptureInput {
         Ok(SuspendedInput(self))
     }
 
-    /// In live Move mode the application underneath owns Escape as well as the mouse.
+    /// With the live pointer tool, the underlying application owns Escape and the mouse.
     pub fn set_escape_enabled(&self, enabled: bool) -> Result<()> {
         self.enable(enabled)
     }

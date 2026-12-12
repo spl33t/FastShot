@@ -290,6 +290,7 @@ pub struct Settings {
     pub autosave_when: AutosaveWhen,
     pub include_cursor: bool,
     pub notify_copy: bool,
+    pub auto_update: bool,
     pub hotkeys: BTreeMap<Action, Hotkey>,
     pub palette_position: Option<[f32; 2]>,
 }
@@ -308,12 +309,13 @@ impl Default for Settings {
             PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()).join("Pictures")
         });
         Self {
-            autostart: false,
+            autostart: true,
             save_directory: pictures.join("FastShot"),
             autosave: false,
             autosave_when: AutosaveWhen::Copy,
             include_cursor: false,
             notify_copy: true,
+            auto_update: true,
             palette_position: None,
             hotkeys: Action::ALL
                 .into_iter()
@@ -577,9 +579,48 @@ pub fn enable_startup(enabled: bool) -> Result<()> {
     set_startup_command(command.as_deref())
 }
 
+pub fn initialize_first_run(settings: &Settings) -> Result<()> {
+    if Settings::path()?.try_exists()? {
+        return Ok(());
+    }
+    let previous = startup_command()?;
+    enable_startup(settings.autostart)?;
+    if let Err(error) = settings.save() {
+        set_startup_command(previous.as_deref())
+            .context(format!("{error:#}. Не удалось восстановить автозапуск"))?;
+        return Err(error);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn updates_default_to_enabled_and_preserve_saved_opt_out() {
+        assert!(Settings::default().auto_update);
+        let previous: Settings = serde_json::from_str(r#"{"autostart":false}"#).unwrap();
+        assert!(previous.auto_update);
+        let opted_out: Settings = serde_json::from_str(r#"{"auto_update":false}"#).unwrap();
+        assert!(!opted_out.auto_update);
+        let roundtrip: Settings =
+            serde_json::from_slice(&serde_json::to_vec(&opted_out).unwrap()).unwrap();
+        assert!(!roundtrip.auto_update);
+    }
+
+    #[test]
+    fn fixes_first_launch_defaults_to_autostart_without_overriding_saved_opt_out() {
+        assert!(Settings::default().autostart);
+        let directory = directory("autostart-default");
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("settings.json");
+        fs::write(&path, br#"{"autostart":false}"#).unwrap();
+        assert!(!Settings::load_from(&path).unwrap().autostart);
+        fs::write(&path, b"{}").unwrap();
+        assert!(Settings::load_from(&path).unwrap().autostart);
+        fs::remove_dir_all(directory).unwrap();
+    }
 
     pub(crate) fn directory(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!(

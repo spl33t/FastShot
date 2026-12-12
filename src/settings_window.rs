@@ -1,6 +1,7 @@
 use crate::{
     native,
     settings::{self, Action, AutosaveWhen, Hotkey, Settings},
+    updates::{self, Manager},
 };
 use anyhow::{Context, Result};
 use std::{mem::size_of, path::PathBuf};
@@ -28,6 +29,14 @@ const WHEN: usize = 23;
 const INCLUDE_CURSOR: usize = 24;
 const NOTIFY_COPY: usize = 25;
 const TABS: usize = 30;
+const AUTO_UPDATE: usize = 40;
+const CHECK_UPDATE: usize = 41;
+const INSTALL_UPDATE: usize = 42;
+const RELEASES: usize = 43;
+const UPDATE_STATUS: usize = 44;
+const RELEASE_NOTES: usize = 45;
+const RELEASE_TITLE: usize = 46;
+const UPDATES_TIMER: usize = 0xf502;
 
 struct Control {
     window: HWND,
@@ -45,6 +54,9 @@ struct Window {
     dpi: i32,
     page: usize,
     status: HWND,
+    updater: Option<Manager>,
+    updates_loaded: bool,
+    update_display: String,
 }
 
 impl Window {
@@ -106,7 +118,9 @@ impl Window {
             [12, 12, 666, 346],
             None,
         )?;
-        for (index, title) in ["Основные", "Горячие клавиши"].iter().enumerate()
+        for (index, title) in ["Основные", "Горячие клавиши", "Обновления"]
+            .iter()
+            .enumerate()
         {
             let mut title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
             let item = TCITEMW {
@@ -248,6 +262,61 @@ impl Window {
                 self.hotkeys.push((action, window));
             }
         }
+        self.label(
+            &format!("Установлена версия v{}", env!("CARGO_PKG_VERSION")),
+            [30, 50, 610, 22],
+            2,
+        )?;
+        self.add(
+            w!("BUTTON"),
+            "Автоматически скачивать и устанавливать обновления",
+            WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+            AUTO_UPDATE,
+            [30, 78, 625, 25],
+            Some(2),
+        )?;
+        self.add(
+            w!("STATIC"),
+            "Нажмите «Проверить обновления»",
+            WINDOW_STYLE(0),
+            UPDATE_STATUS,
+            [30, 112, 250, 70],
+            Some(2),
+        )?;
+        for (id, title, y) in [
+            (CHECK_UPDATE, "Проверить обновления", 190),
+            (INSTALL_UPDATE, "Обновить и перезапустить", 228),
+            (RELEASES, "Релизы на GitHub", 266),
+        ] {
+            self.add(
+                w!("BUTTON"),
+                title,
+                WS_TABSTOP,
+                id,
+                [30, y, 250, 28],
+                Some(2),
+            )?;
+        }
+        self.add(
+            w!("STATIC"),
+            "Что нового",
+            WINDOW_STYLE(0),
+            RELEASE_TITLE,
+            [300, 112, 355, 22],
+            Some(2),
+        )?;
+        self.add(
+            w!("EDIT"),
+            "Описание изменений появится после проверки GitHub.",
+            WS_TABSTOP
+                | WS_BORDER
+                | WS_VSCROLL
+                | WINDOW_STYLE(ES_MULTILINE as u32 | ES_READONLY as u32 | ES_AUTOVSCROLL as u32),
+            RELEASE_NOTES,
+            [300, 138, 355, 166],
+            Some(2),
+        )?;
+        self.label("Проверка при запуске и каждые 6 часов. Установка ждёт завершения захвата; автообновление — также закрытия настроек.", [30, 316, 625, 34], 2)?;
         self.button("По умолчанию", DEFAULTS, [12, 378, 136, 28])?;
         self.button("Сохранить", SAVE, [365, 378, 100, 28])?;
         self.button("Отмена", CANCEL, [473, 378, 95, 28])?;
@@ -261,6 +330,7 @@ impl Window {
             None,
         )?;
         self.set_values();
+        self.poll_updates();
         self.layout()?;
         self.show_page();
         Ok(())
@@ -275,6 +345,7 @@ impl Window {
             for (id, checked) in [
                 (INCLUDE_CURSOR, self.settings.include_cursor),
                 (NOTIFY_COPY, self.settings.notify_copy),
+                (AUTO_UPDATE, self.settings.auto_update),
             ] {
                 SendMessageW(
                     self.control(id),
@@ -334,6 +405,8 @@ impl Window {
                 SendMessageW(self.control(INCLUDE_CURSOR), BM_GETCHECK, None, None).0 == 1;
             settings.notify_copy =
                 SendMessageW(self.control(NOTIFY_COPY), BM_GETCHECK, None, None).0 == 1;
+            settings.auto_update =
+                SendMessageW(self.control(AUTO_UPDATE), BM_GETCHECK, None, None).0 == 1;
             settings.autosave_when =
                 if SendMessageW(self.control(WHEN), CB_GETCURSEL, None, None).0 == 1 {
                     AutosaveWhen::Selection
@@ -394,6 +467,91 @@ impl Window {
         }
     }
 
+    fn request_update(&mut self, install: bool) -> Result<()> {
+        if install {
+            // Preserve all pending preferences before an explicitly requested restart.
+            self.apply()?;
+        }
+        if let Some(updater) = &mut self.updater {
+            if install {
+                updater.install();
+            } else {
+                updater.check(false);
+            }
+        } else if let Some(tray) = native::tray_window() {
+            unsafe {
+                PostMessageW(
+                    Some(tray),
+                    native::UPDATE_COMMAND,
+                    WPARAM(if install { 2 } else { 1 }),
+                    LPARAM(self.window.0 as isize),
+                )?;
+            }
+        } else {
+            self.updater = Manager::new()?;
+            if let Some(updater) = &mut self.updater {
+                if install {
+                    updater.install();
+                } else {
+                    updater.check(false);
+                }
+            } else {
+                anyhow::bail!("Дождитесь завершения другого обновления FastShot");
+            }
+        }
+        self.poll_updates();
+        Ok(())
+    }
+
+    fn poll_updates(&mut self) {
+        if let Some(updater) = &mut self.updater {
+            updater.tick(false);
+            if updater.ready(false, false, true) {
+                match updater.launch(vec![std::process::id()], true) {
+                    Ok(()) => {
+                        unsafe {
+                            let _ = DestroyWindow(self.window);
+                        }
+                        return;
+                    }
+                    Err(error) => updater.fail(format!("{error:#}")),
+                }
+            }
+        }
+        let status = match &self.updater {
+            Some(updater) => updater.status.clone(),
+            None => match updates::Status::load() {
+                Ok(status) => status,
+                Err(_) => return,
+            },
+        };
+        let display = serde_json::to_string(&status).unwrap_or_default();
+        if display == self.update_display {
+            return;
+        }
+        self.update_display = display;
+        unsafe {
+            let _ = SetWindowTextW(self.control(UPDATE_STATUS), &HSTRING::from(&status.message));
+            let _ = EnableWindow(self.control(CHECK_UPDATE), !status.busy());
+            let _ = EnableWindow(
+                self.control(INSTALL_UPDATE),
+                (!status.busy() || status.phase == updates::Phase::Ready)
+                    && status
+                        .release
+                        .as_ref()
+                        .is_some_and(|release| release.is_newer()),
+            );
+            if let Some(release) = status.release {
+                let _ = SetWindowTextW(
+                    self.control(RELEASE_TITLE),
+                    &HSTRING::from(format!("Что нового в {}", release.tag_name)),
+                );
+                let _ =
+                    SetWindowTextW(self.control(RELEASE_NOTES), &HSTRING::from(release.notes()));
+            }
+        }
+    }
+
     fn layout(&mut self) -> Result<()> {
         let mut font = LOGFONTW {
             lfHeight: -self.scaled(13),
@@ -443,6 +601,14 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wp: WPARAM, lp: 
         }
         let state = &mut *pointer;
         match message {
+            WM_TIMER if wp.0 == UPDATES_TIMER => {
+                state.poll_updates();
+                LRESULT(0)
+            }
+            native::UPDATE_EXIT => {
+                let _ = DestroyWindow(window);
+                LRESULT(0)
+            }
             WM_CTLCOLORSTATIC | WM_CTLCOLORBTN
                 if lp.0 == state.control(31).0 as isize
                     || state.controls.iter().any(|control| {
@@ -481,6 +647,24 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wp: WPARAM, lp: 
                             SendMessageW(state.control(AUTOSAVE), BM_GETCHECK, None, None).0 == 1;
                         let _ = EnableWindow(state.control(WHEN), enabled);
                     }
+                    CHECK_UPDATE | INSTALL_UPDATE => {
+                        if let Err(error) = state.request_update(wp.0 & 0xffff == INSTALL_UPDATE) {
+                            let _ = SetWindowTextW(
+                                state.control(UPDATE_STATUS),
+                                &HSTRING::from(format!("{error:#}")),
+                            );
+                        }
+                    }
+                    RELEASES => {
+                        let _ = windows::Win32::UI::Shell::ShellExecuteW(
+                            Some(window),
+                            w!("open"),
+                            &HSTRING::from(updates::RELEASES_URL),
+                            None,
+                            None,
+                            SW_SHOWNORMAL,
+                        );
+                    }
                     BROWSE => {
                         let current = state.read_values();
                         if let Some(folder) = rfd::FileDialog::new()
@@ -503,6 +687,10 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wp: WPARAM, lp: 
                 if notification.idFrom == TABS && notification.code == TCN_SELCHANGE {
                     state.page = SendMessageW(state.tabs, TCM_GETCURSEL, None, None).0 as usize;
                     state.show_page();
+                    if state.page == 2 && !state.updates_loaded {
+                        state.updates_loaded = true;
+                        let _ = state.request_update(false);
+                    }
                 }
                 LRESULT(0)
             }
@@ -526,6 +714,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wp: WPARAM, lp: 
                 LRESULT(0)
             }
             WM_DESTROY => {
+                let _ = KillTimer(Some(window), UPDATES_TIMER);
                 PostQuitMessage(0);
                 LRESULT(0)
             }
@@ -563,7 +752,9 @@ pub fn run() -> Result<()> {
         })
         .ok()?;
         let mut settings = Settings::load()?;
-        settings.autostart = settings::startup_command()?.is_some();
+        if Settings::path()?.try_exists()? {
+            settings.autostart = settings::startup_command()?.is_some();
+        }
         let mut state = Box::new(Window {
             settings,
             window: HWND::default(),
@@ -574,6 +765,13 @@ pub fn run() -> Result<()> {
             dpi: GetDpiForSystem() as i32,
             page: 0,
             status: HWND::default(),
+            updater: if native::tray_window().is_none() {
+                Manager::new()?
+            } else {
+                None
+            },
+            updates_loaded: false,
+            update_display: String::new(),
         });
         let class = WNDCLASSW {
             lpfnWndProc: Some(procedure),
@@ -614,6 +812,7 @@ pub fn run() -> Result<()> {
         state.window = window;
         state.dpi = GetDpiForWindow(window) as i32;
         state.create_controls()?;
+        SetTimer(Some(window), UPDATES_TIMER, 500, None);
         let _ = ShowWindow(window, SW_SHOWNORMAL);
         let _ = SetForegroundWindow(window);
         let mut message = MSG::default();

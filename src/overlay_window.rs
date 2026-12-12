@@ -16,12 +16,39 @@ use windows::{
             DwmGetWindowAttribute, DwmSetWindowAttribute,
         },
         System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentProcessId},
-        UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
+        UI::{
+            HiDpi::GetDpiForWindow,
+            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+            WindowsAndMessaging::*,
+        },
     },
     core::w,
 };
 
 const PRESENT_FRAME: u32 = WM_APP + 20;
+const TOOL_WINDOW_SUBCLASS: usize = 0x4653_4F56;
+
+unsafe extern "system" fn overlay_proc(
+    window: HWND,
+    message: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    unsafe {
+        if message == WM_STYLECHANGING && wp.0 as i32 == GWL_EXSTYLE.0 && lp.0 != 0 {
+            // winit rebuilds extended styles when switching mouse passthrough.
+            // Keep the overlay a tool window so Chromium does not treat its
+            // transparent desktop-sized surface as an opaque occluding window.
+            let styles = &mut *(lp.0 as *mut STYLESTRUCT);
+            styles.styleNew |= WS_EX_TOOLWINDOW.0;
+        } else if message == WM_NCDESTROY {
+            let _ = RemoveWindowSubclass(window, Some(overlay_proc), TOOL_WINDOW_SUBCLASS);
+        }
+        DefSubclassProc(window, message, wp, lp)
+    }
+}
 
 /// A hidden owner keeps the capture out of the taskbar and Alt+Tab without
 /// modifying the renderer's window styles every time its state changes.
@@ -304,6 +331,14 @@ impl Presentation {
     pub fn prepare(owner: NativeWindow, window: NativeWindow, capture: &Capture) -> Result<Self> {
         unsafe {
             let hwnd = HWND(window.0 as *mut _);
+            if !SetWindowSubclass(hwnd, Some(overlay_proc), TOOL_WINDOW_SUBCLASS, 0).as_bool() {
+                bail!("Не удалось настроить окно слоя рисования.");
+            }
+            SetWindowLongPtrW(
+                hwnd,
+                GWL_EXSTYLE,
+                GetWindowLongPtrW(hwnd, GWL_EXSTYLE) | WS_EX_TOOLWINDOW.0 as isize,
+            );
             let enabled = 1_i32;
             DwmSetWindowAttribute(
                 hwnd,

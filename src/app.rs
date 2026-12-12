@@ -26,6 +26,7 @@ use std::{
 #[derive(Clone, Copy, PartialEq)]
 enum Tool {
     Move,
+    Pointer,
     Pen,
     Line,
     Arrow,
@@ -52,6 +53,7 @@ fn color_swatch(ui: &mut egui::Ui, color: [u8; 4], help: &str) -> egui::Response
 #[derive(Clone, Copy)]
 enum Icon {
     Move,
+    Pointer,
     Pen,
     Line,
     Arrow,
@@ -70,6 +72,7 @@ enum Icon {
     AlignCenter,
     AlignRight,
     Detach,
+    Attach,
     Translate,
 }
 
@@ -136,7 +139,7 @@ fn paint_icon_button(
             line((14.0, 4.0), (19.0, 4.0));
             line((19.0, 4.0), (19.0, 9.0));
         }
-        Icon::Detach => {
+        Icon::Detach | Icon::Attach => {
             painter.rect_stroke(
                 Rect::from_min_max(p(4.0, 9.0), p(13.0, 18.0)),
                 1.0,
@@ -144,8 +147,27 @@ fn paint_icon_button(
                 egui::StrokeKind::Inside,
             );
             line((10.0, 12.0), (18.0, 4.0));
-            line((12.0, 4.0), (18.0, 4.0));
-            line((18.0, 4.0), (18.0, 10.0));
+            if matches!(icon, Icon::Attach) {
+                line((10.0, 6.0), (10.0, 12.0));
+                line((10.0, 12.0), (16.0, 12.0));
+            } else {
+                line((12.0, 4.0), (18.0, 4.0));
+                line((18.0, 4.0), (18.0, 10.0));
+            }
+        }
+        Icon::Pointer => {
+            painter.add(egui::Shape::closed_line(
+                vec![
+                    p(5.0, 3.0),
+                    p(5.0, 17.0),
+                    p(9.0, 13.0),
+                    p(12.0, 20.0),
+                    p(15.0, 18.5),
+                    p(12.0, 12.0),
+                    p(18.0, 12.0),
+                ],
+                stroke,
+            ));
         }
         Icon::Move => {
             line((11.0, 3.0), (11.0, 19.0));
@@ -317,7 +339,7 @@ struct MarkPreview {
     raster: Option<stroke_preview::Raster>,
 }
 enum Drag {
-    Select(Pos2),
+    Select(Pos2, Option<Rect>),
     TextBox(Pos2, Rect),
     Resize(usize, Pos2, Rect),
     Region(Pos2, Rect),
@@ -369,6 +391,7 @@ pub struct ScreenText {
     settings: Settings,
     live: bool,
     mouse_passthrough: bool,
+    escape_enabled: bool,
     start_live: bool,
     show_text_settings: bool,
     focus_editor: bool,
@@ -414,6 +437,8 @@ pub struct ScreenText {
     palette_grip: Option<Rect>,
     #[cfg(test)]
     move_button: Option<Rect>,
+    #[cfg(test)]
+    pointer_button: Option<Rect>,
     #[cfg(test)]
     pen_button: Option<Rect>,
     #[cfg(test)]
@@ -540,6 +565,7 @@ impl ScreenText {
             settings: Settings::default(),
             live: false,
             mouse_passthrough: false,
+            escape_enabled: true,
             start_live: false,
             show_text_settings: false,
             focus_editor: false,
@@ -585,6 +611,8 @@ impl ScreenText {
             palette_grip: None,
             #[cfg(test)]
             move_button: None,
+            #[cfg(test)]
+            pointer_button: None,
             #[cfg(test)]
             pen_button: None,
             #[cfg(test)]
@@ -667,10 +695,9 @@ impl ScreenText {
             // was selected in the frozen editor before entering this mode.
             self.selection_before_detach = self.selection;
             self.selection = Some(screen);
-            self.close_ocr();
+            self.select_tool(Tool::Pointer);
             self.drag = None;
             self.text_frame_drag = None;
-            self.show_text_settings = false;
             self.focus_editor = false;
             ctx.memory_mut(|memory| {
                 if let Some(focused) = memory.focused() {
@@ -689,10 +716,14 @@ impl ScreenText {
         if let Some(input) = &self.capture_input {
             input.set_escape_enabled(true)?;
         }
+        self.escape_enabled = true;
         self.document.base = image;
         self.background
             .set(color_image(&self.document.base), TextureOptions::NEAREST);
         self.live = false;
+        if self.tool == Tool::Pointer {
+            self.select_tool(Tool::Move);
+        }
         self.selection = self.selection_before_detach.take().or(self.selection);
         self.palette_selection = None;
         ctx.request_repaint();
@@ -717,14 +748,18 @@ impl ScreenText {
     }
 
     fn sync_live_input(&mut self, ctx: &egui::Context) {
-        let passthrough = self.live && self.tool == Tool::Move;
-        if passthrough == self.mouse_passthrough {
-            return;
+        let passthrough = self.live && self.tool == Tool::Pointer;
+        let escape_enabled = !passthrough || self.color_editor.is_some();
+        if escape_enabled != self.escape_enabled {
+            if let Some(input) = &self.capture_input
+                && let Err(error) = input.set_escape_enabled(escape_enabled)
+            {
+                self.error = Some(format!("Не удалось переключить управление: {error:#}"));
+                return;
+            }
+            self.escape_enabled = escape_enabled;
         }
-        if let Some(input) = &self.capture_input
-            && let Err(error) = input.set_escape_enabled(!passthrough)
-        {
-            self.error = Some(format!("Не удалось переключить управление: {error:#}"));
+        if passthrough == self.mouse_passthrough {
             return;
         }
         ctx.send_viewport_cmd_to(
@@ -1249,8 +1284,12 @@ impl ScreenText {
     }
 
     fn begin_drag(&mut self, point: Pos2, screen: Rect) {
+        if self.tool == Tool::Pointer {
+            return;
+        }
         if let Some(selection) = self.selection {
             if self.tool == Tool::Move
+                && !self.live
                 && let Some(handle) = layout::resize_handle_at(selection, point)
             {
                 self.drag = Some(Drag::Resize(handle, point, selection));
@@ -1273,7 +1312,9 @@ impl ScreenText {
                     Tool::Move => {
                         self.selected_note = None;
                         self.show_text_settings = false;
-                        self.drag = Some(Drag::Region(point, selection));
+                        if !self.live {
+                            self.drag = Some(Drag::Region(point, selection));
+                        }
                     }
                     Tool::Text => {
                         self.selected_note = None;
@@ -1311,18 +1352,23 @@ impl ScreenText {
                 return;
             }
         }
+        // Detach has no crop to create, move or resize.
+        if self.live {
+            return;
+        }
+        let origin = self.selection;
         self.selection = Some(Rect::from_two_pos(point, point));
         self.selected_note = None;
         self.show_text_settings = false;
         self.show_ocr = false;
-        self.drag = Some(Drag::Select(point));
+        self.drag = Some(Drag::Select(point, origin));
     }
 
     fn update_drag(&mut self, point: Pos2, screen: Rect) {
         let scale = self.scale(screen);
         let image_point = self.image_point(point, screen);
         match &self.drag {
-            Some(Drag::Select(start)) => {
+            Some(Drag::Select(start, _)) => {
                 self.selection = Some(Rect::from_two_pos(
                     *start,
                     point.clamp(screen.min, screen.max),
@@ -1407,7 +1453,7 @@ impl ScreenText {
             }
         }
         if response.drag_stopped() {
-            let selection_completed = matches!(self.drag, Some(Drag::Select(_)));
+            let selection_completed = matches!(self.drag, Some(Drag::Select(..)));
             if let Some(Drag::TextBox(_, bounds)) = self.drag.take() {
                 self.add_note(self.image_point(bounds.min, screen));
                 // A long press without stretching still behaves like a click.
@@ -1452,9 +1498,10 @@ impl ScreenText {
                     Sense::click_and_drag()
                 };
                 let (rect, response) = ui.allocate_exact_size(screen.size(), sense);
-                if !self.show_ocr && !(self.live && self.tool == Tool::Move) {
+                if !self.show_ocr && !(self.live && self.tool == Tool::Pointer) {
                     self.canvas_input(ctx, &response, screen);
                 }
+                let crop_interaction = self.show_ocr && self.ocr_crop_input(ctx, &response, screen);
                 // Render the state produced by this input, rather than last frame's state.
                 self.sync_previews(ctx);
                 let painter = ui.painter_at(rect);
@@ -1468,7 +1515,7 @@ impl ScreenText {
                 }
                 if self.live {
                     self.paint_annotations(&painter, screen);
-                    if self.tool == Tool::Move {
+                    if self.tool == Tool::Pointer {
                         return;
                     }
                 } else if let Some(selection) = self.selection {
@@ -1504,10 +1551,7 @@ impl ScreenText {
                         3.0,
                         3.0,
                     ));
-                    for handle in layout::handles(selection)
-                        .into_iter()
-                        .filter(|_| !self.show_ocr)
-                    {
+                    for handle in layout::handles(selection) {
                         let bounds = Rect::from_center_size(handle, Vec2::splat(5.0));
                         painter.rect_filled(bounds, 0.0, Color32::from_rgb(45, 48, 53));
                         painter.rect_stroke(
@@ -1519,17 +1563,14 @@ impl ScreenText {
                     }
                     if let Some((_, _, width, height)) = self.crop_bounds(screen) {
                         let text = format!("{width}×{height}");
-                        let position = Pos2::new(
-                            selection.left(),
-                            (selection.top() - 22.0).max(screen.top() + 3.0),
-                        );
                         let galley = painter.layout_no_wrap(
                             text,
                             FontId::proportional(11.0),
                             Color32::WHITE,
                         );
-                        let label =
-                            Rect::from_min_size(position, galley.size() + Vec2::new(10.0, 5.0));
+                        let size = galley.size() + Vec2::new(10.0, 5.0);
+                        let position = layout::size_label_position(selection, size, screen);
+                        let label = Rect::from_min_size(position, size);
                         painter.rect_filled(label, 3.0, Color32::from_black_alpha(220));
                         painter.galley(position + Vec2::new(5.0, 2.0), galley, Color32::WHITE);
                     }
@@ -1538,7 +1579,38 @@ impl ScreenText {
                     self.paint_annotations(&painter, screen);
                 }
                 if self.show_ocr {
-                    self.ocr_canvas(ctx, &response, &painter, screen);
+                    self.ocr_canvas(ctx, &response, &painter, screen, crop_interaction);
+                    let point = ctx.input(|input| input.pointer.latest_pos());
+                    if let Some(Drag::Resize(handle, start, origin)) = self.drag {
+                        if let Some(point) = point {
+                            ctx.set_cursor_icon(layout::resize_drag_cursor(
+                                origin,
+                                handle,
+                                point - start,
+                                screen,
+                            ));
+                        }
+                    } else if matches!(self.drag, Some(Drag::Region(..))) {
+                        ctx.set_cursor_icon(egui::CursorIcon::Move);
+                    } else if matches!(self.drag, Some(Drag::Select(..))) {
+                        ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                    } else if response.hovered()
+                        && let Some(handle) =
+                            point.and_then(|point| self.ocr_crop_handle_at(point, screen))
+                    {
+                        ctx.set_cursor_icon(layout::resize_cursor(handle));
+                    } else if response.hovered()
+                        && let Some(point) =
+                            point.filter(|point| self.ocr_can_drag_crop_at(*point, screen))
+                    {
+                        ctx.set_cursor_icon(
+                            if self.selection.is_some_and(|crop| crop.contains(point)) {
+                                egui::CursorIcon::Move
+                            } else {
+                                egui::CursorIcon::Crosshair
+                            },
+                        );
+                    }
                     return;
                 }
                 if let Some(Drag::TextBox(_, bounds)) = &self.drag {
@@ -1583,11 +1655,12 @@ impl ScreenText {
                 {
                     let handle = self
                         .selection
-                        .filter(|_| self.tool == Tool::Move)
+                        .filter(|_| self.tool == Tool::Move && !self.live)
                         .and_then(|selection| layout::resize_handle_at(selection, point));
-                    let over_content = self
-                        .selection
-                        .is_some_and(|selection| selection.contains(point))
+                    let over_content = (!self.live
+                        && self
+                            .selection
+                            .is_some_and(|selection| selection.contains(point)))
                         || self.note_at(point, screen).is_some();
                     let cursor = if let Some(handle) = handle {
                         layout::resize_cursor(handle)
@@ -1595,6 +1668,8 @@ impl ScreenText {
                         egui::CursorIcon::Text
                     } else if self.tool == Tool::Move && over_content {
                         egui::CursorIcon::Move
+                    } else if self.live && self.tool == Tool::Move {
+                        egui::CursorIcon::Default
                     } else {
                         egui::CursorIcon::Crosshair
                     };
@@ -1660,12 +1735,122 @@ impl ScreenText {
         ])
     }
 
+    fn ocr_handle_at(handles: Option<[Pos2; 2]>, point: Pos2) -> Option<usize> {
+        handles.and_then(|handles| {
+            handles
+                .iter()
+                .enumerate()
+                .filter(|(_, handle)| {
+                    handle.distance(point) <= 6.0
+                        || Rect::from_min_max(
+                            **handle - Vec2::new(3.0, 9.0),
+                            **handle + Vec2::new(3.0, 1.0),
+                        )
+                        .contains(point)
+                })
+                .min_by(|(_, a), (_, b)| a.distance_sq(point).total_cmp(&b.distance_sq(point)))
+                .map(|(index, _)| index)
+        })
+    }
+
+    fn ocr_crop_handle_at(&self, point: Pos2, screen: Rect) -> Option<usize> {
+        if self.live || Self::ocr_handle_at(self.ocr_handles(screen), point).is_some() {
+            return None;
+        }
+        let selection = self.selection?;
+        let handle = layout::resize_handle_at(selection, point)?;
+        let marker = layout::handles(selection)[handle];
+        let distance = point - marker;
+        let over_marker = distance.x.abs() <= 6.0 && distance.y.abs() <= 6.0;
+        let image_point = Pos2::ZERO + (point - screen.min) / self.scale(screen);
+        if !over_marker
+            && (self.ocr_selection.word_at(image_point).is_some()
+                || self.qr_at(image_point).is_some())
+        {
+            return None;
+        }
+        Some(handle)
+    }
+
+    fn ocr_crop_input(
+        &mut self,
+        ctx: &egui::Context,
+        response: &egui::Response,
+        screen: Rect,
+    ) -> bool {
+        let released = ctx.input(|input| input.pointer.primary_released());
+        let point = primary_release_position(ctx)
+            .or_else(|| response.interact_pointer_pos())
+            .or_else(|| ctx.input(|input| input.pointer.latest_pos()));
+        let pressed = response.is_pointer_button_down_on()
+            && ctx.input(|input| input.pointer.primary_pressed());
+        if (pressed || response.drag_started())
+            && self.drag.is_none()
+            && self.ocr_drag.is_none()
+            && let Some(start) = ctx.input(|input| input.pointer.press_origin()).or(point)
+            && let Some(origin) = self.selection
+        {
+            let drag = if let Some(handle) = self.ocr_crop_handle_at(start, screen) {
+                Some(Drag::Resize(handle, start, origin))
+            } else if response.drag_started() && self.ocr_can_drag_crop_at(start, screen) {
+                Some(if origin.contains(start) {
+                    Drag::Region(start, origin)
+                } else {
+                    Drag::Select(start, Some(origin))
+                })
+            } else {
+                None
+            };
+            if let Some(drag) = drag {
+                // Invalidate workers immediately, but recognize only once the gesture ends.
+                self.close_ocr();
+                self.show_ocr = true;
+                self.ocr_busy = true;
+                self.qr_busy = true;
+                self.ocr_text.clear();
+                self.drag = Some(drag);
+            }
+        }
+        let origin = match self.drag {
+            Some(
+                Drag::Resize(_, _, origin)
+                | Drag::Select(_, Some(origin))
+                | Drag::Region(_, origin),
+            ) => origin,
+            _ => return false,
+        };
+        if let Some(point) = point {
+            self.update_drag(point, screen);
+        }
+        if released || response.drag_stopped() {
+            self.drag = None;
+            if self
+                .selection
+                .is_none_or(|selection| selection.width() < 2.0 || selection.height() < 2.0)
+            {
+                self.selection = Some(origin);
+            }
+            self.recognize(ctx, screen);
+        }
+        true
+    }
+
+    fn ocr_can_drag_crop_at(&self, point: Pos2, screen: Rect) -> bool {
+        let image_point = Pos2::ZERO + (point - screen.min) / self.scale(screen);
+        !self.live
+            && self.selection.is_some()
+            && Self::ocr_handle_at(self.ocr_handles(screen), point).is_none()
+            && self.ocr_selection.word_at(image_point).is_none()
+            && self.qr_at(image_point).is_none()
+    }
+
     fn ocr_canvas(
         &mut self,
         ctx: &egui::Context,
         response: &egui::Response,
         painter: &egui::Painter,
         screen: Rect,
+        crop_interaction: bool,
     ) {
         let scale = self.scale(screen);
         let released = ctx.input(|input| input.pointer.primary_released());
@@ -1679,110 +1864,94 @@ impl ScreenText {
                     .flatten()
             });
         let handles = self.ocr_handles(screen);
-        let handle_at = |point: Pos2| {
-            handles.and_then(|handles| {
-                handles
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, handle)| {
-                        // Keep the grab target close to the visible circle and
-                        // stem so it cannot steal a word in the next text row.
-                        handle.distance(point) <= 6.0
-                            || Rect::from_min_max(
-                                **handle - Vec2::new(3.0, 9.0),
-                                **handle + Vec2::new(3.0, 1.0),
-                            )
-                            .contains(point)
-                    })
-                    .min_by(|(_, a), (_, b)| a.distance_sq(point).total_cmp(&b.distance_sq(point)))
-                    .map(|(index, _)| index)
-            })
-        };
+        let handle_at = |point| Self::ocr_handle_at(handles, point);
         let image_point = |point: Pos2| Pos2::ZERO + (point - screen.min) / scale;
         let shift = ctx.input(|input| input.modifiers.shift);
 
-        let pressed = response.is_pointer_button_down_on()
-            && ctx.input(|input| input.pointer.primary_pressed());
-        if (pressed || response.drag_started()) && self.ocr_drag.is_none() {
-            let start = ctx.input(|input| input.pointer.press_origin()).or(point);
-            self.ocr_drag = None;
-            if let Some(start) = start {
-                if let Some(handle) = handle_at(start)
-                    && let Some(range) = self.ocr_selection.range()
-                {
-                    let (moving, fixed) = if handle == 0 {
-                        (*range.start(), *range.end())
+        if !crop_interaction {
+            let pressed = response.is_pointer_button_down_on()
+                && ctx.input(|input| input.pointer.primary_pressed());
+            if (pressed || response.drag_started()) && self.ocr_drag.is_none() {
+                let start = ctx.input(|input| input.pointer.press_origin()).or(point);
+                self.ocr_drag = None;
+                if let Some(start) = start {
+                    if let Some(handle) = handle_at(start)
+                        && let Some(range) = self.ocr_selection.range()
+                    {
+                        let (moving, fixed) = if handle == 0 {
+                            (*range.start(), *range.end())
+                        } else {
+                            (*range.end(), *range.start())
+                        };
+                        self.ocr_selection.select(fixed, false);
+                        self.ocr_selection.select(moving, true);
+                        let bounds = self.ocr_selection.words[moving].bounds;
+                        let target = screen.min
+                            + Vec2::new(
+                                if handle == 0 {
+                                    bounds.left()
+                                } else {
+                                    bounds.right()
+                                },
+                                bounds.center().y,
+                            ) * scale;
+                        self.ocr_drag = Some(OcrDrag {
+                            start,
+                            offset: start - target,
+                        });
+                    } else if let Some(index) = self.qr_at(image_point(start)) {
+                        self.select_qr(index);
+                    } else if let Some(word) = self.ocr_selection.word_at(image_point(start)) {
+                        self.qr_selected = None;
+                        self.ocr_selection.select(word, shift);
+                        self.ocr_drag = Some(OcrDrag {
+                            start,
+                            offset: Vec2::ZERO,
+                        });
                     } else {
-                        (*range.end(), *range.start())
-                    };
-                    self.ocr_selection.select(fixed, false);
-                    self.ocr_selection.select(moving, true);
-                    let bounds = self.ocr_selection.words[moving].bounds;
-                    let target = screen.min
-                        + Vec2::new(
-                            if handle == 0 {
-                                bounds.left()
-                            } else {
-                                bounds.right()
-                            },
-                            bounds.center().y,
-                        ) * scale;
-                    self.ocr_drag = Some(OcrDrag {
-                        start,
-                        offset: start - target,
-                    });
-                } else if let Some(index) = self.qr_at(image_point(start)) {
+                        self.qr_selected = None;
+                        self.ocr_selection.clear();
+                    }
+                }
+            }
+            if let Some(drag) = self.ocr_drag
+                && (ctx.input(|input| input.pointer.primary_down()) || released)
+                && let Some(point) = point
+                && point.distance(drag.start) > 1.0
+                && let Some(word) = self
+                    .ocr_selection
+                    .nearest_word(image_point(point - drag.offset))
+            {
+                self.ocr_selection.select(word, true);
+            }
+            // A short word drag can still count as a click to egui. Pointer-down
+            // already set its anchor; do not replace that range on release.
+            if response.clicked()
+                && self.ocr_drag.is_none()
+                && let Some(point) = point
+                && handle_at(point).is_none()
+            {
+                if let Some(index) = self.qr_at(image_point(point)) {
                     self.select_qr(index);
-                } else if let Some(word) = self.ocr_selection.word_at(image_point(start)) {
+                } else if let Some(word) = self.ocr_selection.word_at(image_point(point)) {
                     self.qr_selected = None;
                     self.ocr_selection.select(word, shift);
-                    self.ocr_drag = Some(OcrDrag {
-                        start,
-                        offset: Vec2::ZERO,
-                    });
                 } else {
                     self.qr_selected = None;
                     self.ocr_selection.clear();
                 }
             }
-        }
-        if let Some(drag) = self.ocr_drag
-            && (ctx.input(|input| input.pointer.primary_down()) || released)
-            && let Some(point) = point
-            && point.distance(drag.start) > 1.0
-            && let Some(word) = self
-                .ocr_selection
-                .nearest_word(image_point(point - drag.offset))
-        {
-            self.ocr_selection.select(word, true);
-        }
-        // A short word drag can still count as a click to egui. Pointer-down
-        // already set its anchor; do not replace that range on release.
-        if response.clicked()
-            && self.ocr_drag.is_none()
-            && let Some(point) = point
-            && handle_at(point).is_none()
-        {
-            if let Some(index) = self.qr_at(image_point(point)) {
-                self.select_qr(index);
-            } else if let Some(word) = self.ocr_selection.word_at(image_point(point)) {
-                self.qr_selected = None;
-                self.ocr_selection.select(word, shift);
-            } else {
-                self.qr_selected = None;
-                self.ocr_selection.clear();
+            if response.clicked() || response.drag_started() {
+                // Clicking back on the screenshot leaves the optional text editor.
+                ctx.memory_mut(|memory| {
+                    if let Some(focused) = memory.focused() {
+                        memory.surrender_focus(focused);
+                    }
+                });
             }
-        }
-        if response.clicked() || response.drag_started() {
-            // Clicking back on the screenshot leaves the optional text editor.
-            ctx.memory_mut(|memory| {
-                if let Some(focused) = memory.focused() {
-                    memory.surrender_focus(focused);
-                }
-            });
-        }
-        if released {
-            self.ocr_drag = None;
+            if released {
+                self.ocr_drag = None;
+            }
         }
 
         let to_screen = |rect: Rect| {
@@ -1877,6 +2046,18 @@ impl ScreenText {
 
     fn tools_ui(&mut self, ui: &mut egui::Ui) {
         ui.spacing_mut().item_spacing = Vec2::splat(1.0);
+        let pointer = self.live.then(|| {
+            let (_, button) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+            let button = button.on_hover_text("Управление окнами: обычный курсор");
+            if button.clicked() {
+                self.select_tool(Tool::Pointer);
+            }
+            button
+        });
+        #[cfg(test)]
+        {
+            self.pointer_button = pointer.as_ref().map(|button| button.rect);
+        }
         let buttons = [
             (
                 Tool::Move,
@@ -1903,14 +2084,7 @@ impl ScreenText {
         ]
         .map(|(tool, icon, help, action)| {
             let (_, button) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
-            let button = button.on_hover_text(self.action_help(
-                if self.live && tool == Tool::Move {
-                    "Управление окнами"
-                } else {
-                    help
-                },
-                action,
-            ));
+            let button = button.on_hover_text(self.action_help(help, action));
             #[cfg(test)]
             match tool {
                 Tool::Text => self.text_button = Some(button.rect),
@@ -1923,17 +2097,6 @@ impl ScreenText {
             }
             (tool, icon, button)
         });
-        // Process all tool clicks before painting their selected states.
-        for (tool, icon, button) in buttons {
-            paint_icon_button(
-                ui.painter(),
-                button.rect,
-                button.hovered(),
-                ui.is_enabled(),
-                icon,
-                self.tool == tool && !self.show_ocr,
-            );
-        }
         let ink = color_swatch(ui, self.ink, "Цвет штриха и текста");
         #[cfg(test)]
         {
@@ -1958,15 +2121,40 @@ impl ScreenText {
             .max_decimals(0),
         )
         .on_hover_text("Толщина штриха");
+        // Process all tool clicks before painting their selected states.
+        for (tool, icon, button) in buttons {
+            paint_icon_button(
+                ui.painter(),
+                button.rect,
+                button.hovered(),
+                ui.is_enabled(),
+                icon,
+                self.tool == tool && !self.show_ocr,
+            );
+        }
+        if let Some(button) = pointer {
+            paint_icon_button(
+                ui.painter(),
+                button.rect,
+                button.hovered(),
+                ui.is_enabled(),
+                Icon::Pointer,
+                self.tool == Tool::Pointer,
+            );
+        }
     }
 
     fn actions_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, screen: Rect) {
         let detach = icon_button(
             ui,
-            Icon::Detach,
+            if self.live {
+                Icon::Attach
+            } else {
+                Icon::Detach
+            },
             self.live,
             if self.live {
-                "Заморозить текущий экран"
+                "Attach: заморозить экран и вернуться к выделенной области"
             } else {
                 "Detach: рисовать на живом экране"
             },
@@ -2209,10 +2397,10 @@ impl ScreenText {
             self.actions_ui(ui, ctx, screen);
             if self.live {
                 ui.separator();
-                ui.small(if self.tool == Tool::Move {
-                    "Управление окнами"
-                } else {
-                    "Рисование"
+                ui.small(match self.tool {
+                    Tool::Pointer => "Управление окнами",
+                    Tool::Move => "Перемещение",
+                    _ => "Рисование",
                 });
             }
         });
@@ -2884,7 +3072,7 @@ impl ScreenText {
             ctx.memory(|memory| memory.has_focus(egui::Id::new(("inline-note-input", index))))
         });
         if (!ctx.wants_keyboard_input() || inline_has_focus)
-            && !(self.live && self.tool == Tool::Move)
+            && !(self.live && self.tool == Tool::Pointer)
         {
             let (undo, redo) = ctx.input_mut(|input| {
                 let redo = self.consume_action(input, Action::Redo)
@@ -2902,7 +3090,7 @@ impl ScreenText {
                 self.undo(false);
             }
         }
-        if !ctx.wants_keyboard_input() && !(self.live && self.tool == Tool::Move) {
+        if !ctx.wants_keyboard_input() && !(self.live && self.tool == Tool::Pointer) {
             if self.show_ocr && self.qr_selected.is_none() {
                 let select_all =
                     ctx.input_mut(|input| self.consume_action(input, Action::SelectAll));
@@ -3002,7 +3190,6 @@ impl ScreenText {
         if self.start_live {
             self.start_live = false;
             self.selection = Some(screen);
-            self.tool = Tool::Pen;
             self.toggle_detach(ctx, screen);
         }
         while let Ok((request, result)) = self.receiver.try_recv() {
@@ -3039,7 +3226,7 @@ impl ScreenText {
                     ..
                 } = event
                 {
-                    // Holding Escape must not close the capture after resetting a tool.
+                    // Holding Escape must perform only one tool reset.
                     pressed += usize::from(*down && !*repeat);
                     false
                 } else {
@@ -3058,39 +3245,50 @@ impl ScreenText {
         } else {
             local_escapes
         };
-        for _ in 0..if self.live && self.tool == Tool::Move {
-            0
-        } else {
-            escapes
-        } {
-            // Before the crop is committed there is no editor to return to.
-            // Cancel capture immediately, including an unfinished selection drag.
-            if self.selection.is_none() || matches!(self.drag, Some(Drag::Select(_))) {
-                self.close(ctx);
-                return;
-            }
-            if self.tool != Tool::Move
-                || self.color_editor.is_some()
-                || self.show_ocr
-                || self.show_text_settings
-                || self.drag.is_some()
-                || self.text_frame_drag.is_some()
-            {
-                self.select_tool(Tool::Move);
-                self.drag = None;
-                self.text_frame_drag = None;
-                self.focus_editor = false;
-                ctx.memory_mut(|memory| {
-                    if let Some(focused) = memory.focused() {
-                        memory.surrender_focus(focused);
-                    }
-                });
-                egui::Popup::close_all(ctx);
+        for _ in 0..escapes {
+            if self.color_editor.take().is_some() {
                 ctx.request_repaint();
-            } else {
+                continue;
+            }
+            if self.live && self.tool == Tool::Pointer {
+                break;
+            }
+            // Before the first crop is committed there is no editor to return to.
+            if !self.live
+                && (self.selection.is_none() || matches!(self.drag, Some(Drag::Select(_, None))))
+            {
                 self.close(ctx);
                 return;
             }
+            if !self.live
+                && self.tool == Tool::Move
+                && !self.show_ocr
+                && !self.show_text_settings
+                && self.drag.is_none()
+                && self.text_frame_drag.is_none()
+            {
+                self.close(ctx);
+                return;
+            }
+            let tool = if self.live && self.tool == Tool::Move {
+                Tool::Pointer
+            } else {
+                Tool::Move
+            };
+            if let Some(Drag::Select(_, Some(origin))) = self.drag {
+                self.selection = Some(origin);
+            }
+            self.select_tool(tool);
+            self.drag = None;
+            self.text_frame_drag = None;
+            self.focus_editor = false;
+            ctx.memory_mut(|memory| {
+                if let Some(focused) = memory.focused() {
+                    memory.surrender_focus(focused);
+                }
+            });
+            egui::Popup::close_all(ctx);
+            ctx.request_repaint();
         }
         self.keyboard_shortcuts(ctx, screen);
         self.discard_empty_notes(ctx);
@@ -3435,6 +3633,492 @@ mod tests {
             }],
         );
         assert!(app.color_editor.is_none() && !app.finish_next_frame);
+        assert!(app.tool == Tool::Pen);
+        assert!(app.document.snapshot() == before);
+    }
+
+    #[test]
+    fn fixes_escape_closes_only_color_picker_in_ocr_and_text_modes() {
+        for text_mode in [false, true] {
+            let (ctx, mut app) = ocr_app();
+            if text_mode {
+                app.select_tool(Tool::Text);
+                app.add_note([400.0, 300.0]);
+                app.document.notes[app.selected_note.unwrap()].text = "Keep editing".into();
+            } else {
+                app.ocr_selection.select_all();
+            }
+            let tool = app.tool;
+            let note = app.selected_note;
+            let crop = app.selection;
+            let text = app.ocr_selection.selected_text();
+            let before = app.document.snapshot();
+            app.color_editor = Some(if text_mode {
+                ColorTarget::Background
+            } else {
+                ColorTarget::Ink
+            });
+            let mut time = 0.0;
+            let output = frame_output(
+                &mut app,
+                &ctx,
+                &mut time,
+                vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            assert!(app.color_editor.is_none());
+            assert!(app.tool == tool);
+            assert_eq!(app.selected_note, note);
+            assert_eq!(app.selection, crop);
+            assert_eq!(app.ocr_selection.selected_text(), text);
+            assert_eq!(app.show_ocr, !text_mode);
+            assert!(app.document.snapshot() == before);
+            assert!(
+                !output
+                    .viewport_output
+                    .values()
+                    .any(|output| output.commands.contains(&egui::ViewportCommand::Close))
+            );
+        }
+    }
+
+    #[test]
+    fn fixes_detach_pointer_captures_escape_only_while_color_picker_is_open() {
+        let (ctx, mut app) = ocr_app();
+        app.select_tool(Tool::Pointer);
+        app.live = true;
+        app.capture_input = Some(CaptureInput::simulated());
+        app.color_editor = Some(ColorTarget::Ink);
+        let mut time = 0.0;
+        frame(&mut app, &ctx, &mut time, Vec::new());
+        assert!(app.escape_enabled && app.mouse_passthrough);
+        app.capture_input.as_ref().unwrap().press_escape();
+        frame(&mut app, &ctx, &mut time, Vec::new());
+        assert!(app.color_editor.is_none() && app.live && app.tool == Tool::Pointer);
+        assert!(!app.escape_enabled && app.mouse_passthrough);
+    }
+
+    #[test]
+    fn fixes_ocr_crop_moves_from_empty_space_and_recognizes_once_after_release() {
+        for (end, expected_min) in [
+            (Pos2::new(650.0, 410.0), Pos2::new(400.0, 250.0)),
+            (Pos2::new(450.0, 260.0), Pos2::new(200.0, 100.0)),
+            (Pos2::new(-500.0, -500.0), Pos2::ZERO),
+            (Pos2::new(2000.0, 1200.0), Pos2::new(540.0, 370.0)),
+        ] {
+            let (ctx, mut app) = ocr_app();
+            let original = app.selection.unwrap();
+            let document = app.document.snapshot();
+            let mut time = 0.0;
+            for _ in 0..4 {
+                frame(&mut app, &ctx, &mut time, Vec::new());
+            }
+            let start = Pos2::new(550.0, 360.0);
+            let hover = frame_output(
+                &mut app,
+                &ctx,
+                &mut time,
+                vec![egui::Event::PointerMoved(start)],
+            );
+            assert_eq!(hover.platform_output.cursor_icon, egui::CursorIcon::Move);
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let before_request = app.ocr_request;
+            frame(&mut app, &ctx, &mut time, vec![button(start, true)]);
+            assert_eq!(app.ocr_request, before_request);
+            let moving = frame_output(
+                &mut app,
+                &ctx,
+                &mut time,
+                vec![egui::Event::PointerMoved(start.lerp(end, 0.5))],
+            );
+            assert!(matches!(app.drag, Some(Drag::Region(_, crop)) if crop == original));
+            assert_eq!(moving.platform_output.cursor_icon, egui::CursorIcon::Move);
+            let moving_request = app.ocr_request;
+            assert!(moving_request > before_request);
+            frame(
+                &mut app,
+                &ctx,
+                &mut time,
+                vec![egui::Event::PointerMoved(start.lerp(end, 0.75))],
+            );
+            assert_eq!(app.ocr_request, moving_request);
+            frame(
+                &mut app,
+                &ctx,
+                &mut time,
+                vec![
+                    button(end, false),
+                    egui::Event::PointerMoved(Pos2::new(400.0, 300.0)),
+                ],
+            );
+            assert_eq!(
+                app.selection,
+                Some(Rect::from_min_size(expected_min, original.size()))
+            );
+            assert_eq!(app.ocr_origin, expected_min);
+            assert!(app.show_ocr && app.drag.is_none());
+            assert!(app.ocr_request > moving_request);
+            let completed_request = app.ocr_request;
+            frame(&mut app, &ctx, &mut time, Vec::new());
+            assert_eq!(app.ocr_request, completed_request);
+            assert!(app.document.snapshot() == document);
+        }
+    }
+
+    #[test]
+    fn fixes_ocr_crop_movement_preserves_word_and_qr_interactions() {
+        let (ctx, mut app) = ocr_app();
+        let original = app.selection;
+        let request = app.ocr_request;
+        let mut time = 0.0;
+        for _ in 0..4 {
+            frame(&mut app, &ctx, &mut time, Vec::new());
+        }
+        click(&mut app, &ctx, &mut time, Pos2::new(550.0, 360.0));
+        assert_eq!(app.selection, original);
+        assert_eq!(app.ocr_request, request);
+        drag_path(
+            &mut app,
+            &ctx,
+            &mut time,
+            &[Pos2::new(320.0, 229.0), Pos2::new(425.0, 229.0)],
+        );
+        assert_eq!(app.ocr_selection.range(), Some(0..=1));
+        assert_eq!(app.selection, original);
+        app.ocr_origin = Pos2::new(300.0, 200.0);
+        app.qr_codes = vec![qr::Code {
+            text: "QR".into(),
+            bounds: [350.0, 0.0, 45.0, 45.0],
+        }];
+        drag_path(
+            &mut app,
+            &ctx,
+            &mut time,
+            &[Pos2::new(670.0, 220.0), Pos2::new(710.0, 280.0)],
+        );
+        assert_eq!(app.qr_selected, Some(0));
+        assert_eq!(app.selection, original);
+        assert_eq!(app.ocr_request, request);
+    }
+
+    #[test]
+    fn fixes_ocr_crop_reselects_outside_in_all_directions_and_ignores_stale_results() {
+        for (start, end) in [
+            (Pos2::new(100.0, 100.0), Pos2::new(260.0, 180.0)),
+            (Pos2::new(950.0, 100.0), Pos2::new(600.0, 300.0)),
+            (Pos2::new(100.0, 550.0), Pos2::new(450.0, 350.0)),
+            (Pos2::new(950.0, 550.0), Pos2::new(850.0, 480.0)),
+        ] {
+            let (ctx, mut app) = ocr_app();
+            let mut time = 0.0;
+            for _ in 0..4 {
+                frame(&mut app, &ctx, &mut time, Vec::new());
+            }
+            let original = app.selection;
+            let before = app.document.snapshot();
+            let old_request = app.ocr_request;
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(
+                &mut app,
+                &ctx,
+                &mut time,
+                vec![egui::Event::PointerMoved(start), button(start, true)],
+            );
+            assert_eq!(
+                app.selection, original,
+                "A press alone must keep the current crop"
+            );
+            frame(
+                &mut app,
+                &ctx,
+                &mut time,
+                vec![egui::Event::PointerMoved(start.lerp(end, 0.5))],
+            );
+            assert!(matches!(app.drag, Some(Drag::Select(_, previous)) if previous == original));
+            let dragging_request = app.ocr_request;
+            assert!(dragging_request > old_request);
+            app.sender
+                .send((
+                    old_request,
+                    RecognitionReply::Text(Ok(ocr::Recognition {
+                        lines: vec![ocr::Line {
+                            text: "stale".into(),
+                            words: Vec::new(),
+                        }],
+                    })),
+                ))
+                .unwrap();
+            app.sender
+                .send((
+                    old_request,
+                    RecognitionReply::Qr(vec![qr::Code {
+                        text: "stale".into(),
+                        bounds: [0.0, 0.0, 20.0, 20.0],
+                    }]),
+                ))
+                .unwrap();
+            let output = frame_output(
+                &mut app,
+                &ctx,
+                &mut time,
+                vec![egui::Event::PointerMoved(start.lerp(end, 0.75))],
+            );
+            assert_eq!(
+                output.platform_output.cursor_icon,
+                egui::CursorIcon::Crosshair
+            );
+            assert_eq!(
+                app.ocr_request, dragging_request,
+                "Do not recognize during the gesture"
+            );
+            assert!(app.ocr_busy && app.qr_busy && app.ocr_text.is_empty());
+            assert!(app.ocr_selection.words.is_empty() && app.qr_codes.is_empty());
+            // The release position wins over a later hover event in the same frame.
+            frame(
+                &mut app,
+                &ctx,
+                &mut time,
+                vec![
+                    button(end, false),
+                    egui::Event::PointerMoved(Pos2::new(500.0, 300.0)),
+                ],
+            );
+            let expected = Rect::from_two_pos(start, end);
+            assert_eq!(app.selection, Some(expected));
+            assert_eq!(app.ocr_origin, expected.min);
+            assert!(app.show_ocr && app.tool == Tool::Move && app.drag.is_none());
+            assert!(app.ocr_request > dragging_request);
+            let finished_request = app.ocr_request;
+            frame(&mut app, &ctx, &mut time, Vec::new());
+            assert_eq!(
+                app.ocr_request, finished_request,
+                "Recognize once on release"
+            );
+            assert!(app.document.snapshot() == before);
+        }
+    }
+
+    #[test]
+    fn fixes_ocr_crop_outside_click_preserves_region_and_empty_drag_restores_it() {
+        let (ctx, mut app) = ocr_app();
+        let mut time = 0.0;
+        for _ in 0..4 {
+            frame(&mut app, &ctx, &mut time, Vec::new());
+        }
+        let original = app.selection;
+        let old_request = app.ocr_request;
+        let start = Pos2::new(100.0, 100.0);
+        click(&mut app, &ctx, &mut time, start);
+        assert_eq!(app.selection, original);
+        assert_eq!(app.ocr_request, old_request);
+        assert!(app.show_ocr);
+        drag_path(
+            &mut app,
+            &ctx,
+            &mut time,
+            &[start, Pos2::new(100.0, 140.0), Pos2::new(100.0, 180.0)],
+        );
+        assert_eq!(app.selection, original);
+        assert_eq!(app.ocr_origin, original.unwrap().min);
+        assert!(app.show_ocr && app.drag.is_none());
+    }
+
+    #[test]
+    fn fixes_ocr_crop_reselection_preserves_text_handles_outside_the_crop() {
+        let (ctx, mut app) = ocr_app();
+        for word in &mut app.ocr_selection.words[2..] {
+            word.bounds = word.bounds.translate(Vec2::new(0.0, 175.0));
+        }
+        app.ocr_selection.select(2, false);
+        let original = app.selection;
+        let mut time = 0.0;
+        for _ in 0..4 {
+            frame(&mut app, &ctx, &mut time, Vec::new());
+        }
+        let screen = ctx.content_rect();
+        let handle = app.ocr_handles(screen).unwrap()[1];
+        assert!(!original.unwrap().contains(handle));
+        assert!(!app.ocr_can_drag_crop_at(handle, screen));
+        let old_request = app.ocr_request;
+        drag_path(
+            &mut app,
+            &ctx,
+            &mut time,
+            &[handle, Pos2::new(425.0, 460.0)],
+        );
+        assert_eq!(app.selection, original);
+        assert_eq!(app.ocr_request, old_request);
+        assert_eq!(app.ocr_selection.range(), Some(2..=3));
+    }
+
+    #[test]
+    fn fixes_ocr_crop_resizes_from_all_handles_and_refreshes_once_on_release() {
+        let cases = [
+            (
+                Pos2::new(300.0, 200.0),
+                Pos2::new(270.0, 180.0),
+                [270.0, 180.0, 800.0, 450.0],
+            ),
+            (
+                Pos2::new(550.0, 200.0),
+                Pos2::new(550.0, 180.0),
+                [300.0, 180.0, 800.0, 450.0],
+            ),
+            (
+                Pos2::new(800.0, 200.0),
+                Pos2::new(830.0, 180.0),
+                [300.0, 180.0, 830.0, 450.0],
+            ),
+            (
+                Pos2::new(800.0, 325.0),
+                Pos2::new(830.0, 325.0),
+                [300.0, 200.0, 830.0, 450.0],
+            ),
+            (
+                Pos2::new(800.0, 450.0),
+                Pos2::new(830.0, 470.0),
+                [300.0, 200.0, 830.0, 470.0],
+            ),
+            (
+                Pos2::new(550.0, 450.0),
+                Pos2::new(550.0, 470.0),
+                [300.0, 200.0, 800.0, 470.0],
+            ),
+            (
+                Pos2::new(300.0, 450.0),
+                Pos2::new(270.0, 470.0),
+                [270.0, 200.0, 800.0, 470.0],
+            ),
+            (
+                Pos2::new(300.0, 325.0),
+                Pos2::new(270.0, 325.0),
+                [270.0, 200.0, 800.0, 450.0],
+            ),
+        ];
+        for (start, end, [left, top, right, bottom]) in cases {
+            let (ctx, mut app) = ocr_app();
+            let mut time = 0.0;
+            for _ in 0..4 {
+                frame(&mut app, &ctx, &mut time, Vec::new());
+            }
+            let before = app.document.snapshot();
+            let old_request = app.ocr_request;
+            frame(
+                &mut app,
+                &ctx,
+                &mut time,
+                vec![
+                    egui::Event::PointerMoved(start),
+                    egui::Event::PointerButton {
+                        pos: start,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            assert!(matches!(app.drag, Some(Drag::Resize(..))), "{start:?}");
+            assert!(app.show_ocr && app.ocr_selection.words.is_empty());
+            let resizing_request = app.ocr_request;
+            assert!(resizing_request > old_request);
+            app.sender
+                .send((
+                    old_request,
+                    RecognitionReply::Qr(vec![qr::Code {
+                        text: "stale".into(),
+                        bounds: [0.0, 0.0, 20.0, 20.0],
+                    }]),
+                ))
+                .unwrap();
+            frame(
+                &mut app,
+                &ctx,
+                &mut time,
+                vec![egui::Event::PointerMoved(start.lerp(end, 0.5))],
+            );
+            assert_eq!(
+                app.ocr_request, resizing_request,
+                "Recognition restarted during the drag"
+            );
+            assert!(app.qr_codes.is_empty());
+            frame(
+                &mut app,
+                &ctx,
+                &mut time,
+                vec![
+                    egui::Event::PointerButton {
+                        pos: end,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerMoved(Pos2::new(450.0, 300.0)),
+                ],
+            );
+            assert_eq!(
+                app.selection,
+                Some(Rect::from_min_max(
+                    Pos2::new(left, top),
+                    Pos2::new(right, bottom)
+                )),
+                "{start:?}"
+            );
+            assert!(app.drag.is_none() && app.show_ocr && app.tool == Tool::Move);
+            assert!(app.ocr_request > resizing_request);
+            assert_eq!(app.ocr_origin, Pos2::new(left, top));
+            assert!(app.document.snapshot() == before);
+        }
+    }
+
+    #[test]
+    fn fixes_ocr_resize_preserves_word_selection_at_the_crop_edge() {
+        let (ctx, mut app) = ocr_app();
+        app.ocr_selection.words[0].bounds = app.ocr_selection.words[0]
+            .bounds
+            .translate(Vec2::new(-9.0, 0.0));
+        let crop = app.selection;
+        let mut time = 0.0;
+        for _ in 0..4 {
+            frame(&mut app, &ctx, &mut time, Vec::new());
+        }
+        click(&mut app, &ctx, &mut time, Pos2::new(303.0, 229.0));
+        assert_eq!(app.ocr_selection.range(), Some(0..=0));
+        assert_eq!(app.selection, crop);
+        let handle = app.ocr_handles(ctx.content_rect()).unwrap()[0];
+        drag_path(
+            &mut app,
+            &ctx,
+            &mut time,
+            &[handle, handle + Vec2::new(70.0, 0.0)],
+        );
+        assert_eq!(app.ocr_selection.range(), Some(0..=1));
+        assert_eq!(app.selection, crop);
+        drag_path(
+            &mut app,
+            &ctx,
+            &mut time,
+            &[Pos2::new(800.0, 325.0), Pos2::new(300.0, 325.0)],
+        );
+        assert_eq!(
+            app.selection, crop,
+            "An empty crop should restore the previous region"
+        );
+        assert!(app.show_ocr && app.drag.is_none());
     }
 
     #[test]
@@ -4137,7 +4821,7 @@ mod tests {
     }
 
     #[test]
-    fn detach_omits_the_frozen_background_and_move_passes_input_to_other_windows() {
+    fn detach_omits_the_frozen_background_and_pointer_passes_input_to_other_windows() {
         let (ctx, mut app) = ocr_app();
         app.show_ocr = false;
         app.capture_input = Some(CaptureInput::simulated());
@@ -4147,8 +4831,9 @@ mod tests {
             frame(&mut app, &ctx, &mut time, Vec::new());
         }
         app.toggle_detach(&ctx, ctx.content_rect());
+        app.select_tool(Tool::Pointer);
         let output = frame_output(&mut app, &ctx, &mut time, Vec::new());
-        assert!(app.live && app.mouse_passthrough && app.tool == Tool::Move);
+        assert!(app.live && app.mouse_passthrough && app.tool == Tool::Pointer);
         assert_eq!(app.selection, Some(ctx.content_rect()));
         assert_eq!(app.document.base, original);
         assert!(!output.shapes.iter().any(|shape| matches!(&shape.shape,
@@ -4177,7 +4862,7 @@ mod tests {
                 .commands
                 .contains(&egui::ViewportCommand::Close)
         );
-        app.select_tool(Tool::Pen);
+        app.select_tool(Tool::Move);
         let output = frame_output(&mut app, &ctx, &mut time, Vec::new());
         assert!(app.live && !app.mouse_passthrough);
         assert!(
@@ -4185,6 +4870,140 @@ mod tests {
                 .commands
                 .contains(&egui::ViewportCommand::MousePassthrough(false))
         );
+    }
+
+    #[test]
+    fn detach_pointer_button_is_separate_from_move_and_returns_to_move_on_attach() {
+        let (ctx, mut app) = ocr_app();
+        app.select_tool(Tool::Move);
+        let original = app.selection;
+        let mut time = 0.0;
+        for _ in 0..4 {
+            frame(&mut app, &ctx, &mut time, Vec::new());
+        }
+        assert!(app.pointer_button.is_none());
+        let detach = app.detach_button.unwrap().center();
+        click(&mut app, &ctx, &mut time, detach);
+        frame(&mut app, &ctx, &mut time, Vec::new());
+        assert!(app.live && app.mouse_passthrough && app.tool == Tool::Pointer);
+        let pointer = app.pointer_button.unwrap();
+        assert!(app.palette_rect.unwrap().contains_rect(pointer));
+        assert!(pointer.right() < app.move_button.unwrap().left());
+        assert!(!pointer.intersects(app.palette_grip.unwrap()));
+        click(&mut app, &ctx, &mut time, pointer.center());
+        assert!(app.live && app.mouse_passthrough && app.tool == Tool::Pointer);
+        let move_button = app.move_button.unwrap().center();
+        click(&mut app, &ctx, &mut time, move_button);
+        assert!(app.live && !app.mouse_passthrough && app.tool == Tool::Move);
+        click(&mut app, &ctx, &mut time, pointer.center());
+        click(&mut app, &ctx, &mut time, detach);
+        frame(&mut app, &ctx, &mut time, Vec::new());
+        assert!(!app.live && !app.mouse_passthrough && app.tool == Tool::Move);
+        assert!(app.pointer_button.is_none());
+        assert_eq!(app.selection, original);
+    }
+
+    #[test]
+    fn detach_move_drags_notes_and_keeps_editor_shortcuts_without_changing_the_crop() {
+        let (ctx, mut app) = ocr_app();
+        app.select_tool(Tool::Move);
+        app.document.notes.push(TextNote {
+            x: 350.0,
+            y: 250.0,
+            text: "Переместить".into(),
+            ..app.template.clone()
+        });
+        let original = app.document.notes[0].clone();
+        let crop = app.selection;
+        let mut time = 0.0;
+        frame(&mut app, &ctx, &mut time, Vec::new());
+        app.toggle_detach(&ctx, ctx.content_rect());
+        app.select_tool(Tool::Move);
+        frame(&mut app, &ctx, &mut time, Vec::new());
+        let start = Pos2::new(360.0, 260.0);
+        let end = Pos2::new(900.0, 150.0);
+        drag_path(
+            &mut app,
+            &ctx,
+            &mut time,
+            &[start, Pos2::new(600.0, 200.0), end],
+        );
+        assert_eq!(app.selected_note, Some(0));
+        assert_eq!(
+            (app.document.notes[0].x, app.document.notes[0].y),
+            (890.0, 140.0)
+        );
+        assert_eq!(app.selection, Some(ctx.content_rect()));
+        assert_eq!(app.selection_before_detach, crop);
+        assert!(!app.mouse_passthrough && app.escape_enabled);
+        let key = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        frame(
+            &mut app,
+            &ctx,
+            &mut time,
+            vec![key(egui::Key::Z, egui::Modifiers::CTRL)],
+        );
+        assert_eq!(
+            (app.document.notes[0].x, app.document.notes[0].y),
+            (original.x, original.y)
+        );
+        assert!(!app.document.redo.is_empty());
+        click(&mut app, &ctx, &mut time, start);
+        frame(
+            &mut app,
+            &ctx,
+            &mut time,
+            vec![key(egui::Key::Delete, egui::Modifiers::NONE)],
+        );
+        assert!(app.document.notes.is_empty());
+        assert_eq!(app.selection_before_detach, crop);
+    }
+
+    #[test]
+    fn detach_move_never_creates_moves_or_resizes_an_invisible_crop() {
+        let (ctx, mut app) = ocr_app();
+        app.select_tool(Tool::Move);
+        let mut time = 0.0;
+        frame(&mut app, &ctx, &mut time, Vec::new());
+        let crop = app.selection;
+        app.toggle_detach(&ctx, ctx.content_rect());
+        app.select_tool(Tool::Move);
+        frame(&mut app, &ctx, &mut time, Vec::new());
+        for start in [
+            Pos2::new(0.0, 0.0),
+            Pos2::new(1040.0, 310.0),
+            Pos2::new(520.0, 620.0),
+            Pos2::new(400.0, 350.0),
+            Pos2::new(300.0, 200.0),
+        ] {
+            let output = frame_output(
+                &mut app,
+                &ctx,
+                &mut time,
+                vec![egui::Event::PointerMoved(start)],
+            );
+            assert_eq!(
+                output.platform_output.cursor_icon,
+                egui::CursorIcon::Default
+            );
+            drag_path(
+                &mut app,
+                &ctx,
+                &mut time,
+                &[start, Pos2::new(600.0, 350.0), Pos2::new(650.0, 380.0)],
+            );
+            assert!(app.drag.is_none());
+            assert_eq!(app.selection, Some(ctx.content_rect()));
+            assert_eq!(app.selection_before_detach, crop);
+        }
+        app.toggle_detach(&ctx, ctx.content_rect());
+        assert_eq!(app.selection, crop);
     }
 
     #[test]
@@ -4299,13 +5118,13 @@ mod tests {
     }
 
     #[test]
-    fn direct_detach_starts_with_a_brush_and_a_full_screen_area() {
+    fn direct_detach_starts_with_the_pointer_and_a_full_screen_area() {
         let (ctx, mut app) = ocr_app();
         app.show_ocr = false;
         app.start_live = true;
         let mut time = 0.0;
         let output = frame_output(&mut app, &ctx, &mut time, Vec::new());
-        assert!(app.live && app.tool == Tool::Pen && !app.mouse_passthrough);
+        assert!(app.live && app.tool == Tool::Pointer && app.mouse_passthrough);
         assert_eq!(app.selection, Some(ctx.content_rect()));
         assert!(!output.shapes.iter().any(|shape| matches!(&shape.shape,
             egui::Shape::Mesh(mesh) if mesh.texture_id == app.background.id())));
@@ -5389,7 +6208,7 @@ mod tests {
                 &mut time,
                 vec![egui::Event::PointerMoved(Pos2::new(400.0, 300.0))],
             );
-            assert!(matches!(app.drag, Some(Drag::Select(_))));
+            assert!(matches!(app.drag, Some(Drag::Select(..))));
             assert!(app.selection.is_some());
             let output = frame_output(&mut app, &ctx, &mut time, vec![escape()]);
             assert!(
@@ -5454,14 +6273,16 @@ mod tests {
         app.capture_input.as_ref().unwrap().press_escape();
         assert!(
             closes(&run(&mut app, Vec::new())),
-            "Native Escape must close capture without any focused-window event"
+            "Native Escape must close the frame editor when Move is already selected"
         );
+        assert!(app.tool == Tool::Move);
     }
 
     #[test]
     fn queued_native_escapes_are_not_lost_before_the_first_ui_frame() {
         let (ctx, mut app) = ocr_app();
         app.select_tool(Tool::Pen);
+        app.live = true;
         let input = CaptureInput::simulated();
         input.press_escape();
         input.press_escape();
@@ -5469,9 +6290,9 @@ mod tests {
         app.capture_input = Some(input);
         let mut time = 0.0;
         let output = frame_output(&mut app, &ctx, &mut time, Vec::new());
-        assert!(app.tool == Tool::Move);
+        assert!(app.tool == Tool::Pointer && app.mouse_passthrough);
         assert!(
-            output
+            !output
                 .viewport_output
                 .values()
                 .any(|viewport| viewport.commands.contains(&egui::ViewportCommand::Close))
@@ -5479,7 +6300,7 @@ mod tests {
     }
 
     #[test]
-    fn escape_resets_tools_and_text_editing_before_a_fresh_press_closes_capture() {
+    fn escape_resets_frame_tools_and_text_editing_then_closes_from_move() {
         let ctx = egui::Context::default();
         let fonts = Fonts::load().unwrap();
         let capture = Capture {
@@ -5560,6 +6381,117 @@ mod tests {
             closes(&output),
             "A fresh Escape in the Move tool closes the capture"
         );
+    }
+
+    #[test]
+    fn detach_escape_routes_every_tool_through_move_to_pointer_without_closing() {
+        let (ctx, mut app) = ocr_app();
+        app.document.notes.push(TextNote {
+            x: 350.0,
+            y: 250.0,
+            text: "Сохранить надпись".into(),
+            ..app.template.clone()
+        });
+        let before = app.document.snapshot();
+        let mut time = 0.0;
+        frame(&mut app, &ctx, &mut time, Vec::new());
+        app.toggle_detach(&ctx, ctx.content_rect());
+        app.capture_input = Some(CaptureInput::simulated());
+        for tool in [
+            Tool::Pointer,
+            Tool::Move,
+            Tool::Pen,
+            Tool::Line,
+            Tool::Arrow,
+            Tool::Rectangle,
+            Tool::Highlighter,
+            Tool::Text,
+        ] {
+            app.select_tool(tool);
+            if matches!(tool, Tool::Move | Tool::Text) {
+                app.selected_note = Some(0);
+                app.show_text_settings = true;
+                app.focus_editor = true;
+            }
+            frame(&mut app, &ctx, &mut time, Vec::new());
+            let expected = if matches!(tool, Tool::Move | Tool::Pointer) {
+                Tool::Pointer
+            } else {
+                Tool::Move
+            };
+            app.capture_input.as_ref().unwrap().press_escape();
+            let output = frame_output(&mut app, &ctx, &mut time, Vec::new());
+            assert!(app.live && app.tool == expected);
+            assert!(app.selected_note.is_none() && !app.show_text_settings && !app.focus_editor);
+            assert!(app.drag.is_none() && app.text_frame_drag.is_none());
+            assert_eq!(app.mouse_passthrough, expected == Tool::Pointer);
+            assert_eq!(app.escape_enabled, expected != Tool::Pointer);
+            assert!(
+                !output
+                    .viewport_output
+                    .values()
+                    .any(|viewport| viewport.commands.contains(&egui::ViewportCommand::Close))
+            );
+            assert!(app.document.snapshot() == before);
+            app.capture_input.as_ref().unwrap().press_escape();
+            frame(&mut app, &ctx, &mut time, Vec::new());
+            assert!(app.live && app.tool == Tool::Pointer && app.mouse_passthrough);
+        }
+    }
+
+    #[test]
+    fn escape_cancels_replacing_an_existing_crop_and_returns_to_move() {
+        for ocr in [false, true] {
+            let (ctx, mut app) = ocr_app();
+            app.show_ocr = ocr;
+            let original = app.selection;
+            let mut time = 0.0;
+            for _ in 0..4 {
+                frame(&mut app, &ctx, &mut time, Vec::new());
+            }
+            let start = Pos2::new(100.0, 100.0);
+            frame(
+                &mut app,
+                &ctx,
+                &mut time,
+                vec![
+                    egui::Event::PointerMoved(start),
+                    egui::Event::PointerButton {
+                        pos: start,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            frame(
+                &mut app,
+                &ctx,
+                &mut time,
+                vec![egui::Event::PointerMoved(Pos2::new(200.0, 150.0))],
+            );
+            assert!(matches!(app.drag, Some(Drag::Select(_, Some(_)))));
+            let output = frame_output(
+                &mut app,
+                &ctx,
+                &mut time,
+                vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            assert_eq!(app.selection, original);
+            assert!(app.tool == Tool::Move && app.drag.is_none() && !app.show_ocr);
+            assert!(
+                !output
+                    .viewport_output
+                    .values()
+                    .any(|viewport| viewport.commands.contains(&egui::ViewportCommand::Close))
+            );
+        }
     }
 
     #[test]

@@ -250,6 +250,9 @@ const MENU_DRAW: usize = 4;
 pub const SETTINGS_CHANGED: u32 = WM_APP + 3;
 pub const CHANGE_HOTKEY: u32 = WM_APP + 4;
 pub const COPY_NOTIFICATION: u32 = WM_APP + 5;
+pub const UPDATE_COMMAND: u32 = WM_APP + 6;
+pub const UPDATE_EXIT: u32 = WM_APP + 7;
+const UPDATES_TIMER: usize = 0xf501;
 const MENU_QUICK_CAPTURE: usize = 5;
 static HOOK_WINDOW: AtomicIsize = AtomicIsize::new(0);
 static F12_DOWN: AtomicBool = AtomicBool::new(false);
@@ -438,9 +441,62 @@ struct TrayState {
     hotkeys: Option<[HotkeyRegistration; 2]>,
     copy_notice: Option<crate::copy_notification::CopyNotification>,
     taskbar_message: u32,
+    updater: Option<crate::updates::Manager>,
+    update_settings: Option<HWND>,
     done: bool,
 }
 impl TrayState {
+    fn poll_updates(&mut self) {
+        if self.updater.is_none() {
+            self.updater = crate::updates::Manager::new().ok().flatten();
+        }
+        let auto_update = self.settings.auto_update && crate::updates::automatic_updates_allowed();
+        let capture_active = [&mut self.child, &mut self.quick_child]
+            .into_iter()
+            .any(|child| {
+                child
+                    .as_mut()
+                    .is_some_and(|child| !matches!(child.try_wait(), Ok(Some(_))))
+            });
+        // Settings can also be opened directly with --settings, outside our children.
+        let settings_open = unsafe {
+            FindWindowW(w!("FastShotSettings"), w!("Настройки FastShot")).is_ok()
+        };
+        let Some(updater) = &mut self.updater else {
+            return;
+        };
+        updater.tick(auto_update);
+        if updater.status.phase == crate::updates::Phase::Error {
+            self.update_settings = None;
+        }
+        if updater.ready(auto_update, capture_active, settings_open) {
+            let mut parents = vec![std::process::id()];
+            if let Some(window) = self.update_settings {
+                let mut pid = 0;
+                unsafe {
+                    GetWindowThreadProcessId(window, Some(&mut pid));
+                }
+                if pid != 0 {
+                    parents.push(pid);
+                }
+            }
+            match updater.launch(parents, self.update_settings.is_some()) {
+                Ok(()) => {
+                    if let Some(window) = self.update_settings {
+                        unsafe {
+                            let _ = PostMessageW(Some(window), UPDATE_EXIT, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                    self.done = true;
+                }
+                Err(error) => {
+                    updater.fail(format!("{error:#}"));
+                    self.update_settings = None;
+                }
+            }
+        }
+    }
+
     fn set_hotkeys(&mut self, window: HWND, settings: &Settings) -> Result<()> {
         if self.hotkeys.as_ref().is_some_and(|hotkeys| {
             hotkeys[0].binding == settings.binding(Action::Capture)
@@ -602,6 +658,20 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
             return LRESULT(0);
         }
         match message {
+            WM_TIMER if wp.0 == UPDATES_TIMER => {
+                state.poll_updates();
+                LRESULT(0)
+            }
+            UPDATE_COMMAND => {
+                if let Some(updater) = &mut state.updater {
+                    if wp.0 == 1 {
+                        updater.check(false);
+                    } else if wp.0 == 2 && updater.install() {
+                        state.update_settings = Some(HWND(lp.0 as *mut _));
+                    }
+                }
+                LRESULT(0)
+            }
             CHANGE_HOTKEY => {
                 let mut settings = state.settings.clone();
                 settings
@@ -668,9 +738,6 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
                                     state.settings.binding(Action::Capture).label()
                                 )),
                             );
-                            let _ =
-                                AppendMenuW(menu, MF_STRING, MENU_DRAW, w!("Рисовать на экране"));
-                            let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, w!("Настройки…"));
                             let _ = AppendMenuW(
                                 menu,
                                 MF_STRING,
@@ -680,6 +747,10 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
                                     state.settings.binding(Action::CaptureScreen).label()
                                 )),
                             );
+                            let _ =
+                                AppendMenuW(menu, MF_STRING, MENU_DRAW, w!("Рисовать на экране"));
+                            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+                            let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, w!("Настройки…"));
                             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
                             let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT, w!("Выход"));
                             let mut position = POINT::default();
@@ -781,6 +852,7 @@ pub fn run_tray(settings: Settings) -> Result<()> {
             CloseHandle(mutex)?;
             return Ok(());
         }
+        crate::settings::initialize_first_run(&settings)?;
         let instance = GetModuleHandleW(None)?;
         let icon = tray_icon()?;
         let mut state = Box::new(TrayState {
@@ -793,6 +865,8 @@ pub fn run_tray(settings: Settings) -> Result<()> {
             hotkeys: None,
             copy_notice: None,
             taskbar_message: RegisterWindowMessageW(w!("TaskbarCreated")),
+            updater: crate::updates::Manager::new().ok().flatten(),
+            update_settings: None,
             done: false,
         });
         let class = WNDCLASSW {
@@ -827,6 +901,7 @@ pub fn run_tray(settings: Settings) -> Result<()> {
             bail!("Не удалось добавить значок в трей")
         }
         state.set_hotkeys(window, &state.settings.clone())?;
+        SetTimer(Some(window), UPDATES_TIMER, 500, None);
         let mut message = MSG::default();
         loop {
             if state.done {
@@ -839,6 +914,7 @@ pub fn run_tray(settings: Settings) -> Result<()> {
             DispatchMessageW(&message);
         }
         drop(state.hotkeys.take());
+        let _ = KillTimer(Some(window), UPDATES_TIMER);
         let _ = DestroyWindow(window);
         CloseHandle(mutex)?;
         drop(state);

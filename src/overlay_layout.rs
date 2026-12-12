@@ -141,6 +141,24 @@ pub fn handles(rect: Rect) -> [Pos2; 8] {
     ]
 }
 
+pub fn size_label_position(selection: Rect, size: Vec2, screen: Rect) -> Pos2 {
+    let above = Pos2::new(selection.left(), selection.top() - size.y - 4.0);
+    if screen.contains_rect(Rect::from_min_size(above, size)) {
+        return above;
+    }
+    let x = if selection.left() + size.x + 4.0 <= screen.right() {
+        selection.left() + 4.0
+    } else {
+        selection.right() - size.x - 4.0
+    };
+    let y = if selection.top() + size.y + 4.0 <= screen.bottom() {
+        selection.top() + 4.0
+    } else {
+        selection.bottom() - size.y - 4.0
+    };
+    Pos2::new(x, y)
+}
+
 pub fn resize_handle_at(rect: Rect, point: Pos2) -> Option<usize> {
     const TOLERANCE: f32 = 6.0;
     if !rect.expand(TOLERANCE).contains(point) {
@@ -222,6 +240,29 @@ pub fn resize(rect: Rect, handle: usize, delta: Vec2, screen: Rect) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fixes_size_label_jumps_inside_instead_of_sliding_against_the_screen_edge() {
+        let screen = Rect::from_min_max(Pos2::new(-1200.0, -200.0), Pos2::new(0.0, 500.0));
+        let size = Vec2::new(80.0, 18.0);
+        let outside = Rect::from_min_size(Pos2::new(-1000.0, -177.0), Vec2::new(300.0, 200.0));
+        assert_eq!(
+            size_label_position(outside, size, screen),
+            Pos2::new(-1000.0, -199.0)
+        );
+        let inside = outside.translate(Vec2::new(0.0, -2.0));
+        let position = size_label_position(inside, size, screen);
+        assert_eq!(position, Pos2::new(-996.0, -175.0));
+        assert!(inside.contains_rect(Rect::from_min_size(position, size)));
+        for selection in [
+            screen,
+            Rect::from_min_size(Pos2::new(-2.0, 498.0), Vec2::splat(2.0)),
+        ] {
+            assert!(screen.contains_rect(Rect::from_min_size(
+                size_label_position(selection, size, screen),
+                size
+            )));
+        }
+    }
     #[test]
     fn monitor_placement_uses_visible_displays_and_adjacent_space() {
         let screen = Rect::from_min_max(Pos2::new(-1200.0, -200.0), Pos2::new(2400.0, 900.0));

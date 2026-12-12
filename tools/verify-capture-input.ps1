@@ -65,7 +65,7 @@ function Start-CaptureInput([string]$Argument) {
     Start-Sleep -Milliseconds 150
 }
 function Assert-CaptureInputClosed {
-    Wait-CaptureInput { $script:captureInputProcess.HasExited } 'Escape did not close the capture'
+    Wait-CaptureInput { $script:captureInputProcess.HasExited } 'Capture did not close'
     if ($script:captureInputProcess.ExitCode -ne 0) { throw "Capture failed: $($script:captureInputProcess.ExitCode)" }
     if (-not [CaptureInputProbe]::EscapeAvailable()) { throw 'Escape was not released after capture' }
 }
@@ -124,7 +124,7 @@ Invoke-InteractiveScenario $taskInteractiveSession 'Esc: системная па
     Start-Sleep -Milliseconds 100
     Send-CaptureInputKey 0x1b
     Assert-CaptureInputClosed
-    Write-Output 'One action while Escape is held; next physical press closes: OK'
+    Write-Output 'One action while Escape is held; a fresh press from Move closes: OK'
     Start-CaptureInput '--demo'
     Send-CaptureInputKey 0x1b # Finish text editing and select Move.
     Start-Sleep -Milliseconds 400
