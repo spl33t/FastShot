@@ -94,7 +94,7 @@ See THIRD_PARTY_NOTICES.txt for dependency and bundled-font notices.
     [void]$notices.AppendLine("FastShot v$version - third-party notices")
     [void]$notices.AppendLine('Dependency declarations and license texts supplied with the resolved packages.')
     [void]$notices.AppendLine('This file does not assign a license to FastShot itself.')
-    foreach ($dependency in ($metadata.packages | Where-Object { $_.source } | Sort-Object name,version)) {
+    foreach ($dependency in ($metadata.packages | Where-Object { $_.id -ne $package.id } | Sort-Object name,version)) {
         [void]$notices.AppendLine("`n================================================================")
         [void]$notices.AppendLine("$($dependency.name) $($dependency.version)")
         [void]$notices.AppendLine("License: $($dependency.license)")

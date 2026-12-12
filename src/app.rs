@@ -304,10 +304,12 @@ fn panel_frame() -> egui::Frame {
         .inner_margin(3.0)
 }
 fn color_image(image: &RgbaImage) -> ColorImage {
-    ColorImage::from_rgba_unmultiplied(
-        [image.width() as usize, image.height() as usize],
-        image.as_raw(),
-    )
+    crate::memory_profile::within(crate::memory_profile::Part::TextureCpu, || {
+        ColorImage::from_rgba_unmultiplied(
+            [image.width() as usize, image.height() as usize],
+            image.as_raw(),
+        )
+    })
 }
 
 fn primary_release_position(ctx: &egui::Context) -> Option<Pos2> {
@@ -504,24 +506,29 @@ impl ScreenText {
         demo: bool,
         window: NativeWindow,
     ) -> Self {
-        let mut definitions = FontDefinitions::default();
-        for (index, face) in fonts.0.iter().enumerate() {
-            for (suffix, bytes) in [("", &face.bytes), ("-bold", &face.bold_bytes)] {
-                let key = format!("note-{index}{suffix}");
-                definitions
-                    .font_data
-                    .insert(key.clone(), FontData::from_owned(bytes.clone()).into());
+        let definitions =
+            crate::memory_profile::within(crate::memory_profile::Part::FontDefinitions, || {
+                let mut definitions = FontDefinitions::default();
+                for (index, face) in fonts.0.iter().enumerate() {
+                    for (suffix, bytes) in [("", &face.bytes), ("-bold", &face.bold_bytes)] {
+                        let key = format!("note-{index}{suffix}");
+                        definitions
+                            .font_data
+                            .insert(key.clone(), FontData::from_owned(bytes.clone()).into());
+                        definitions
+                            .families
+                            .insert(FontFamily::Name(key.clone().into()), vec![key]);
+                    }
+                }
                 definitions
                     .families
-                    .insert(FontFamily::Name(key.clone().into()), vec![key]);
-            }
-        }
-        definitions
-            .families
-            .entry(FontFamily::Proportional)
-            .or_default()
-            .insert(0, "note-0".into());
+                    .entry(FontFamily::Proportional)
+                    .or_default()
+                    .insert(0, "note-0".into());
+                definitions
+            });
         ctx.set_fonts(definitions);
+        crate::memory_profile::mark("egui_font_definitions_ready");
         ctx.set_theme(egui::Theme::Light);
         ctx.style_mut(|style| {
             style.animation_time = 0.0;
@@ -534,6 +541,7 @@ impl ScreenText {
             color_image(&capture.image),
             TextureOptions::NEAREST,
         );
+        crate::memory_profile::mark("desktop_texture_queued");
         let language = languages
             .iter()
             .position(|l| l.tag.starts_with("ru"))
@@ -3325,8 +3333,13 @@ impl eframe::App for ScreenText {
         [0.0; 4]
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.ui(ctx);
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        crate::memory_profile::within(crate::memory_profile::Part::FrameUi, || self.ui(ctx));
+        crate::memory_profile::frame(
+            ctx,
+            frame,
+            || serde_json::json!({"base_image_bytes":self.document.base.as_raw().capacity(),"marks":self.document.marks.len(),"notes":self.document.notes.len()}),
+        );
     }
 
     fn on_exit(&mut self) {

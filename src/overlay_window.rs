@@ -472,6 +472,7 @@ pub fn renderer_options() -> egui_wgpu::WgpuConfiguration {
         wgpu_setup: egui_wgpu::WgpuSetupCreateNew {
             power_preference: wgpu::PowerPreference::LowPower,
             device_descriptor: Arc::new(move |adapter| {
+                crate::memory_profile::mark("graphics_adapter_ready_before_device");
                 let mut descriptor = default_descriptor(adapter);
                 // DX12's performance preset reserves 256/64 MiB allocation
                 // blocks. A screenshot editor needs much smaller pools.

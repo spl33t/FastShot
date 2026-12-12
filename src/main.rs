@@ -6,6 +6,7 @@ mod capture_input;
 mod clipboard;
 mod copy_notification;
 mod document;
+mod memory_profile;
 mod native;
 mod ocr;
 mod ocr_selection;
@@ -114,6 +115,10 @@ fn smoke_check() -> Result<()> {
 
 fn run() -> Result<()> {
     let arguments: Vec<_> = std::env::args().skip(1).collect();
+    #[cfg(feature = "memory-profile")]
+    if arguments.first().map(String::as_str) == Some("--memory-graphics-probe") {
+        return memory_profile::graphics_probe();
+    }
     if arguments.first().map(String::as_str) == Some("--apply-update") {
         return updates::apply_update(
             arguments
@@ -179,8 +184,10 @@ fn run() -> Result<()> {
     if arguments.iter().any(|argument| argument == "--settings") {
         return settings_window::run();
     }
-    let settings = settings::Settings::load()?;
+    let settings =
+        memory_profile::within(memory_profile::Part::Settings, settings::Settings::load)?;
     settings.validate()?;
+    memory_profile::mark("settings_ready");
     if arguments
         .iter()
         .any(|argument| argument == "--quick-capture")
@@ -196,26 +203,47 @@ fn run() -> Result<()> {
             ),
         );
     }
-    let _ocr_runtime = ocr::Runtime::new()?;
+    let _ocr_runtime = memory_profile::within(memory_profile::Part::OcrRuntime, ocr::Runtime::new)?;
+    memory_profile::mark("ocr_runtime_ready");
     if arguments.iter().any(|argument| argument == "--smoke-check") {
         return smoke_check();
     }
     // Reserve Escape before capturing the desktop or initializing the UI.
-    let capture_input = capture_input::CaptureInput::new()?;
+    let capture_input = memory_profile::within(
+        memory_profile::Part::CaptureInput,
+        capture_input::CaptureInput::new,
+    )?;
+    memory_profile::mark("capture_input_ready");
     // Freeze the desktop before creating any overlay windows.
-    let mut capture = native::capture_desktop_with_cursor(settings.include_cursor && !demo)?;
-    let fonts = Fonts::load()?;
+    let mut capture = memory_profile::within(memory_profile::Part::Capture, || {
+        native::capture_desktop_with_cursor(settings.include_cursor && !demo)
+    })?;
+    memory_profile::detail(
+        "capture_ready",
+        || serde_json::json!({"dimensions":capture.image.dimensions(),"image_capacity":capture.image.as_raw().capacity()}),
+    );
+    let fonts = memory_profile::within(memory_profile::Part::Fonts, Fonts::load)?;
+    memory_profile::detail(
+        "fonts_ready",
+        || serde_json::json!({"source_bytes":fonts.0.iter().map(|f|f.bytes.capacity()+f.bold_bytes.capacity()).sum::<usize>()}),
+    );
     if demo {
         capture.image = document::demo_image(&fonts);
     }
-    let languages = std::thread::spawn(ocr::languages)
-        .join()
-        .unwrap()
-        .unwrap_or_default();
+    let languages = std::thread::spawn(|| {
+        memory_profile::within(memory_profile::Part::OcrLanguages, ocr::languages)
+    })
+    .join()
+    .unwrap()
+    .unwrap_or_default();
+    memory_profile::mark("ocr_languages_ready");
     if capture_input.take_escapes() > 0 {
         return Ok(());
     }
-    let host = overlay_window::OverlayHost::new(&capture)?;
+    let host = memory_profile::within(memory_profile::Part::NativeWindows, || {
+        overlay_window::OverlayHost::new(&capture)
+    })?;
+    memory_profile::mark("native_host_ready");
     let owner = host.window();
     let options = eframe::NativeOptions {
         viewport: host.viewport(&capture),
@@ -223,26 +251,39 @@ fn run() -> Result<()> {
         wgpu_options: overlay_window::renderer_options(),
         ..Default::default()
     };
-    eframe::run_native(
-        "FastShot",
-        options,
-        Box::new(move |cc| {
-            Ok(Box::new(app::ScreenText::new(
-                cc,
-                capture,
-                fonts,
-                languages,
-                demo,
-                capture_input,
-                owner,
-            )?))
-        }),
-    )
-    .map_err(|error| anyhow::anyhow!(error.to_string()))
+    memory_profile::mark("before_eframe");
+    let result = memory_profile::within(memory_profile::Part::Renderer, || {
+        eframe::run_native(
+            "FastShot",
+            options,
+            Box::new(move |cc| {
+                memory_profile::gpu("gpu_renderer_ready", cc.wgpu_render_state.as_ref());
+                Ok(Box::new(memory_profile::within(
+                    memory_profile::Part::EditorState,
+                    || {
+                        app::ScreenText::new(
+                            cc,
+                            capture,
+                            fonts,
+                            languages,
+                            demo,
+                            capture_input,
+                            owner,
+                        )
+                    },
+                )?))
+            }),
+        )
+    });
+    memory_profile::mark("eframe_returned");
+    result.map_err(|error| anyhow::anyhow!(error.to_string()))
 }
 
 fn main() {
-    if let Err(error) = run() {
+    memory_profile::mark("entry");
+    let result = run();
+    memory_profile::mark("run_finished");
+    if let Err(error) = result {
         if std::env::args().any(|argument| {
             matches!(
                 argument.as_str(),

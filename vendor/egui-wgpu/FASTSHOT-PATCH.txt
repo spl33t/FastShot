@@ -1,0 +1,7 @@
+Upstream: egui-wgpu 0.33.3
+Git: https://github.com/emilk/egui/commit/44cdd653e2317d300fb8a6c9c36b03f23991e803
+Source: crates/egui-wgpu
+
+FastShot patch: src/lib.rs releases unused DX12 adapters after normal adapter/device selection. RenderState.available_adapters retains only the selected adapter on DX12. Selection, surface compatibility checks, fallback and other backends are unchanged.
+
+Cargo.toml includes the local upstream license files. No other upstream code changes.

@@ -7,6 +7,9 @@ description = "Minimal Windows screenshot utility with inline text annotations a
 repository = "https://github.com/spl33t/FastShot"
 publish = false
 
+[features]
+memory-profile = ["wgpu/counters", "windows/Win32_System_ProcessStatus", "windows/Win32_Graphics_Dxgi"]
+
 [dependencies]
 anyhow = "1"
 ab_glyph = "0.2"
@@ -34,6 +37,9 @@ windows = { version = "=0.61.3", features = [
 
 [dev-dependencies]
 qrcode = { version = "0.15", default-features = false }
+
+[patch.crates-io]
+egui-wgpu = { path = "vendor/egui-wgpu" }
 
 [profile.release]
 lto = "thin"
