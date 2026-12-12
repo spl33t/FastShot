@@ -1,11 +1,20 @@
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'release-assets.ps1')
 $PSNativeCommandUseErrorActionPreference = $false
 if ($env:GITHUB_ACTIONS -ne 'true' -or -not $env:GH_TOKEN -or -not $env:GH_REPO) {
     throw 'Release publication requires GitHub Actions and its repository token'
 }
 $tag = $env:RELEASE_TAG
 $directory = $env:ARTIFACT_DIRECTORY
-$assetNames = @('FastShot.exe',"FastShot-v$env:RELEASE_VERSION-windows-x64.zip",'THIRD_PARTY_NOTICES.txt','BUILD_INFO.json','SHA256SUMS.txt')
+$signatureReport = Join-Path $directory 'SIGNATURES.json'
+if ($env:REQUIRE_SIGNING -eq 'true' -and -not (Test-Path -LiteralPath $signatureReport)) {
+    throw 'A verified signing report is required before publication'
+}
+if (Test-Path -LiteralPath $signatureReport) {
+    $verifiedPublisher = ([IO.File]::ReadAllText($signatureReport) | ConvertFrom-Json).publisher
+    & (Join-Path $PSScriptRoot '../../tools/verify-release-signatures.ps1') -Directory $directory -ExpectedSubject $verifiedPublisher
+}
+$assetNames = @(Get-FastShotReleaseAssets $directory $env:RELEASE_VERSION -IncludeBuildInfo) + @('SHA256SUMS.txt')
 $assets = @($assetNames | ForEach-Object { (Get-Item -LiteralPath (Join-Path $directory $_)).FullName })
 function Find-Release {
     # The releases/tags endpoint only returns published releases. Include drafts
@@ -52,6 +61,7 @@ foreach ($name in $assetNames) {
     }
 }
 $runUrl = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+$signingDescription = if (Test-Path -LiteralPath $signatureReport) { 'Authenticode signatures and timestamps verified; see SIGNATURES.json.' } else { 'This build is not Authenticode-signed; Windows SmartScreen warnings may appear.' }
 $notes = [regex]::Replace($notes,'(?s)\s*<!-- fastshot-actions-build:start -->.*?<!-- fastshot-actions-build:end -->','').TrimEnd()
 $provenance = @"
 
@@ -62,6 +72,7 @@ $provenance = @"
 Windows x64 binaries were built and tested by [GitHub Actions]($runUrl).
 Source commit: [$env:SOURCE_COMMIT]($env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/commit/$env:SOURCE_COMMIT).
 See BUILD_INFO.json and SHA256SUMS.txt for build details and checksums.
+$signingDescription
 <!-- fastshot-actions-build:end -->
 "@
 $notesFile = Join-Path $env:RUNNER_TEMP 'fastshot-release-notes.md'
@@ -75,5 +86,5 @@ if ($LASTEXITCODE -ne 0) { throw 'Could not publish the release' }
 - [Release]($env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/releases/tag/$tag)
 - Source: $env:SOURCE_COMMIT
 - Rust: $env:RUST_TOOLCHAIN
-- Windows x64 executable, ZIP, dependency notices, build provenance and SHA-256 verified.
+- Windows x64 installer, Velopack feed and update package, dependency notices, build provenance and SHA-256 verified.
 "@ >> $env:GITHUB_STEP_SUMMARY

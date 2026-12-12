@@ -574,17 +574,7 @@ impl TrayState {
             self.update_settings = None;
         }
         if updater.ready_for_manual_install(capture_active) {
-            let mut parents = vec![std::process::id()];
-            if let Some(window) = self.update_settings {
-                let mut pid = 0;
-                unsafe {
-                    GetWindowThreadProcessId(window, Some(&mut pid));
-                }
-                if pid != 0 {
-                    parents.push(pid);
-                }
-            }
-            match updater.launch_requested(parents, self.update_settings.is_some()) {
+            match updater.launch_requested(self.update_settings.is_some()) {
                 Ok(()) => {
                     if let Some(window) = self.update_settings {
                         unsafe {
@@ -762,7 +752,6 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
             WM_TIMER if wp.0 == UPDATES_TIMER => {
                 state.retry_hotkeys(hwnd);
                 state.poll_updates();
-                let _ = crate::updates::report_tray_started();
                 state.arm_timer(hwnd);
                 LRESULT(0)
             }
@@ -935,27 +924,39 @@ fn focus_process(pid: u32) {
     }
 }
 
-fn tray_icon() -> Result<HICON> {
-    let mut pixels = vec![0_u8; 32 * 32 * 4];
-    for y in 0..32 {
-        for x in 0..32 {
-            let inside = (3..29).contains(&x) && (3..29).contains(&y);
-            if inside {
-                let i = (y * 32 + x) * 4;
-                let white = ((7..25).contains(&x) && (y == 7 || y == 24))
-                    || ((7..25).contains(&y) && (x == 7 || x == 24))
-                    || ((12..21).contains(&x) && (11..14).contains(&y))
-                    || ((15..18).contains(&x) && (12..21).contains(&y));
-                pixels[i..i + 4].copy_from_slice(if white {
-                    &[255, 255, 255, 255]
-                } else {
-                    &[194, 106, 82, 255]
-                });
-            }
+pub fn application_icon(size: i32) -> Result<HICON> {
+    // Shared resource icons are owned by Windows and must not be destroyed.
+    let image = unsafe {
+        LoadImageW(
+            Some(GetModuleHandleW(None)?.into()),
+            windows::core::PCWSTR(std::ptr::without_provenance(1)), // MAKEINTRESOURCEW(1)
+            IMAGE_ICON,
+            size,
+            size,
+            LR_SHARED,
+        )?
+    };
+    Ok(HICON(image.0))
+}
+
+pub fn set_window_icons(window: HWND) -> Result<()> {
+    for (kind, metric) in [(ICON_BIG, SM_CXICON), (ICON_SMALL, SM_CXSMICON)] {
+        let icon = application_icon(unsafe { GetSystemMetrics(metric) })?;
+        unsafe {
+            SendMessageW(
+                window,
+                WM_SETICON,
+                Some(WPARAM(kind as usize)),
+                Some(LPARAM(icon.0 as isize)),
+            );
         }
     }
-    let mask = [0_u8; 128];
-    Ok(unsafe { CreateIcon(None, 32, 32, 1, 32, mask.as_ptr(), pixels.as_ptr())? })
+    Ok(())
+}
+
+fn tray_icon() -> Result<HICON> {
+    // The tray owns this copy and releases it in TrayState::drop.
+    unsafe { Ok(CopyIcon(application_icon(GetSystemMetrics(SM_CXSMICON))?)?) }
 }
 
 pub fn run_tray(settings: Settings, apply_pending: bool) -> Result<()> {
@@ -964,30 +965,19 @@ pub fn run_tray(settings: Settings, apply_pending: bool) -> Result<()> {
         let mutex_name = if std::env::var_os("FASTSHOT_CONFIG_DIR").is_some() {
             format!("Local\\FastShot.Tray.{instance_key}")
         } else {
-            // Share the normal-instance lock with earlier portable builds.
+            // Share the normal-instance lock with earlier releases.
             "Local\\ScreenText.Tray.0.2".into()
         };
         let mutex = CreateMutexW(None, false, &windows::core::HSTRING::from(mutex_name))?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             CloseHandle(mutex)?;
+            crate::installation::tray_ready(true);
             return Ok(());
-        }
-        if apply_pending {
-            match crate::updates::recover_interrupted_trial() {
-                Ok(true) => {
-                    CloseHandle(mutex)?;
-                    return Ok(());
-                }
-                Ok(false) => {}
-                Err(error) => {
-                    eprintln!("Не удалось восстановить прежнюю версию: {error:#}");
-                }
-            }
         }
         let mut updater = crate::updates::Manager::new().ok().flatten();
         if apply_pending
             && settings.auto_update
-            && crate::updates::startup_updates_allowed()
+            && crate::updates::automatic_updates_allowed()
             && let Some(manager) = &mut updater
         {
             match manager.apply_pending_on_startup() {
@@ -1053,7 +1043,11 @@ pub fn run_tray(settings: Settings, apply_pending: bool) -> Result<()> {
             bail!("Не удалось добавить значок в трей")
         }
         state.activate_hotkeys(window, state.hotkey_bindings)?;
-        // Report readiness from the message loop, then sleep until work is due.
+        crate::installation::tray_ready(false);
+        if std::env::args().any(|argument| argument == "--show-settings") {
+            state.open_settings();
+        }
+        // Sleep until work is due.
         SetTimer(Some(window), UPDATES_TIMER, 1, None);
         let mut message = MSG::default();
         loop {
@@ -1071,7 +1065,6 @@ pub fn run_tray(settings: Settings, apply_pending: bool) -> Result<()> {
         let _ = DestroyWindow(window);
         CloseHandle(mutex)?;
         drop(state);
-        crate::updates::report_clean_exit();
     }
     Ok(())
 }

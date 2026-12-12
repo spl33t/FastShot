@@ -336,7 +336,7 @@ fn known_folder(id: &GUID) -> Result<PathBuf> {
 
 impl Settings {
     pub fn path() -> Result<PathBuf> {
-        // Also allows verification and portable deployments to use an isolated
+        // Also allows verification to use an isolated
         // configuration without changing the user's normal preferences.
         let directory = match std::env::var_os("FASTSHOT_CONFIG_DIR") {
             Some(directory) => PathBuf::from(directory),
@@ -567,7 +567,7 @@ pub fn set_startup_command(command: Option<&str>) -> Result<()> {
 
 pub fn enable_startup(enabled: bool) -> Result<()> {
     let command = if enabled {
-        let executable = std::env::current_exe()?;
+        let executable = crate::installation::launcher()?;
         let command = format!("\"{}\"", executable.display());
         if command.encode_utf16().count() > 260 {
             bail!("Путь к программе слишком длинный для автозапуска Windows");

@@ -1,4 +1,10 @@
-param([switch]$SkipBuild)
+param(
+    [switch]$SkipBuild,
+    [switch]$RequireSigning,
+    [string]$AzureTrustedSignFile = $env:FASTSHOT_AZURE_SIGNING_METADATA,
+    [string]$SignParams = $env:FASTSHOT_SIGN_PARAMS,
+    [string]$SignTemplate = $env:FASTSHOT_SIGN_TEMPLATE
+)
 
 $ErrorActionPreference = 'Stop'
 $fastShotRoot = Split-Path -Parent $PSScriptRoot
@@ -9,6 +15,25 @@ if (-not (Test-Path -LiteralPath $fastShotCargo)) {
 $env:Path = (Split-Path -Parent $fastShotCargo) + ';' + $env:Path
 Push-Location -LiteralPath $fastShotRoot
 try {
+    $signingProviders = @(@($AzureTrustedSignFile,$SignParams,$SignTemplate) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    if ($signingProviders.Count -gt 1) { throw 'Configure exactly one signing provider' }
+    if ($RequireSigning -and $signingProviders.Count -eq 0) {
+        throw 'Publishing requires a trusted signing provider. Configure FASTSHOT_AZURE_SIGNING_METADATA, FASTSHOT_SIGN_PARAMS or FASTSHOT_SIGN_TEMPLATE.'
+    }
+    if ($RequireSigning -and [string]::IsNullOrWhiteSpace($env:FASTSHOT_SIGNING_SUBJECT)) {
+        throw 'Publishing requires FASTSHOT_SIGNING_SUBJECT with the exact certificate subject of the publisher.'
+    }
+    if ($AzureTrustedSignFile) {
+        $signingMetadata = [IO.File]::ReadAllText([IO.Path]::GetFullPath($AzureTrustedSignFile)) | ConvertFrom-Json
+        foreach ($field in @('Endpoint','CodeSigningAccountName','CertificateProfileName')) {
+            if ([string]::IsNullOrWhiteSpace($signingMetadata.$field)) { throw "Missing Azure signing metadata field: $field" }
+        }
+        if (([uri]$signingMetadata.Endpoint).Scheme -ne 'https') { throw 'Azure signing requires an HTTPS endpoint' }
+    }
+    & (Join-Path $PSScriptRoot 'generate-branding.ps1')
+    $dotnet = (Get-Command dotnet -ErrorAction Stop).Source
+    & $dotnet tool restore
+    if ($LASTEXITCODE -ne 0) { throw 'Could not restore the pinned Velopack CLI (.NET 8 SDK required)' }
     $hostInfo = & rustc -vV
     if ($LASTEXITCODE -ne 0) { throw 'Could not query the Rust toolchain' }
     if (-not ($hostInfo -contains 'host: x86_64-pc-windows-msvc')) {
@@ -23,18 +48,33 @@ try {
     $metadata = $metadataText | ConvertFrom-Json
     $package = $metadata.packages | Where-Object { $_.name -eq 'fastshot' -and $_.source -eq $null }
     if (@($package).Count -ne 1) { throw 'FastShot package metadata was not found' }
+    $velopackSdk = @($metadata.packages | Where-Object { $_.name -eq 'velopack' })
+    $velopackCli = ([IO.File]::ReadAllText((Join-Path $fastShotRoot '.config\dotnet-tools.json')) | ConvertFrom-Json).tools.vpk.version
+    if ($velopackSdk.Count -ne 1 -or $velopackSdk[0].version -ne $velopackCli) {
+        throw 'The Velopack Rust SDK and pinned vpk CLI versions must match'
+    }
     $version = $package.version
     $destination = Join-Path $fastShotRoot "artifacts\releases\$version"
+    $releaseRoot = [IO.Path]::GetFullPath((Join-Path $fastShotRoot 'artifacts\releases')) + [IO.Path]::DirectorySeparatorChar
+    if (-not ([IO.Path]::GetFullPath($destination)).StartsWith($releaseRoot,[StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Release output must remain inside artifacts/releases'
+    }
+    if (Test-Path -LiteralPath $destination) { Remove-Item -LiteralPath $destination -Recurse -Force }
     [void](New-Item -ItemType Directory -Path $destination -Force)
-    $executable = Join-Path $destination 'FastShot.exe'
+    $payload = Join-Path $fastShotRoot ('target\packaging\' + [Guid]::NewGuid().ToString('N'))
+    [void](New-Item -ItemType Directory -Path $payload -Force)
+    $executable = Join-Path $payload 'FastShot.exe'
     Copy-Item -LiteralPath (Join-Path $fastShotRoot 'target\overlay\release\fastshot.exe') -Destination $executable -Force
 
     $readme = @"
 FastShot v$version - Windows 10/11 x64
 https://github.com/spl33t/FastShot
 
-Run FastShot.exe. No installation or Visual C++ Redistributable is required.
-The app starts in the system tray; the icon may be under Windows' hidden icons.
+Install FastShot using FastShot-Setup.exe from the GitHub release.
+FastShot starts with Windows and stays in the system tray, ready for a hotkey.
+The icon may be under Windows' hidden icons. Right-click it to open Settings.
+The first launch confirms installation and explains the capture shortcuts.
+No administrator rights, .NET runtime or Visual C++ Redistributable is required.
 
 Ctrl+F12: freeze the desktop and select a screenshot region.
 V/P/L/A/R/H/T: move, pen, line, arrow, rectangle, highlighter, text.
@@ -55,22 +95,19 @@ No screenshots are uploaded to a remote service.
 Right-click the tray icon -> Settings for a native Windows preferences window.
 General: start with Windows, screenshot folder, autosave and its timing.
 Hotkeys: customize capture and editor shortcuts. Ctrl+O opens OCR/QR by default.
-Updates: check GitHub releases, install manually and read the release changelog.
+Updates: Velopack checks GitHub releases, downloads and verifies update packages.
 Automatic updates are enabled by default; disable them in Settings if preferred.
 Updates download in the background, survive exit and install on the next launch.
 The app verifies SHA-256 again before installing. It never restarts automatically
 while you are working. Update and restart now in Settings applies it immediately
 after any active capture finishes.
-Damaged and abandoned update files are cleaned automatically. Three failed
-downloads pause automatic retries of that file; a fixed release or manual retry
-is still supported.
-The previous EXE is kept until the new tray starts and stays alive for
-10 seconds. An early crash restores the previous version and blocks automatic
-retries of that release file. Interrupted verification is recovered next launch.
+Three failed downloads pause automatic retries of that package; a fixed release
+or manual retry is still supported. Velopack manages package replacement.
 An occupied shortcut does not fail startup or roll back an update. The tray and
 free shortcuts keep working; Settings shows the conflict. Missing shortcuts are
 retried every five seconds without replacing another app's registration.
-Keep FastShot.exe in a folder writable by your user account for in-place updates.
+Uninstall through Windows Settings -> Apps -> Installed apps -> FastShot.
+Uninstall removes FastShot's startup entry and keeps preferences and screenshots.
 Pen and highlighter show a brush outline matching the actual stroke thickness.
 Draw on screen in the tray menu starts live annotation mode (also --detach).
 The Detach button switches between a frozen screenshot and the live desktop.
@@ -87,7 +124,7 @@ Current limitations:
 See README.md and CHANGELOG.md in the repository for detailed instructions.
 See THIRD_PARTY_NOTICES.txt for dependency and bundled-font notices.
 "@
-    $readmePath = Join-Path $destination 'README.txt'
+    $readmePath = Join-Path $payload 'README.txt'
     Set-Content -LiteralPath $readmePath -Value $readme -Encoding UTF8
 
     $notices = New-Object System.Text.StringBuilder
@@ -118,17 +155,47 @@ See THIRD_PARTY_NOTICES.txt for dependency and bundled-font notices.
             [void]$notices.AppendLine([IO.File]::ReadAllText($rustLicensePath))
         }
     }
-    $noticesPath = Join-Path $destination 'THIRD_PARTY_NOTICES.txt'
+    $noticesPath = Join-Path $payload 'THIRD_PARTY_NOTICES.txt'
     Set-Content -LiteralPath $noticesPath -Value $notices.ToString() -Encoding UTF8
-    $archive = Join-Path $destination "FastShot-v$version-windows-x64.zip"
-    Compress-Archive -LiteralPath @($executable,$readmePath,$noticesPath) -DestinationPath $archive -Force
-    $checksumLines = foreach ($asset in @($executable,$archive,$noticesPath)) {
-        $hash = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
-        "$hash  $([IO.Path]::GetFileName($asset))"
+    $changelog = [IO.File]::ReadAllText((Join-Path $fastShotRoot 'CHANGELOG.md'))
+    $section = [regex]::Match($changelog,('(?ms)^## v' + [regex]::Escape($version) + '[^\r\n]*\r?\n(.*?)(?=^## |\z)'))
+    if (-not $section.Success) { throw 'The package version is missing from CHANGELOG.md' }
+    $releaseNotes = Join-Path $destination 'RELEASE_NOTES.md'
+    [IO.File]::WriteAllText($releaseNotes,$section.Groups[1].Value.Trim(),[Text.UTF8Encoding]::new($false))
+    Copy-Item -LiteralPath $releaseNotes -Destination (Join-Path $payload 'RELEASE_NOTES.md')
+    $vpkArgs = @('tool','run','vpk','--','pack','--packId','FastShot','--packVersion',$version,
+        '--packDir',$payload,'--mainExe','FastShot.exe','--packTitle','FastShot','--packAuthors','spl33t',
+        '--runtime','win-x64','--channel','win','--outputDir',$destination,'--noPortable','--delta','None',
+        '--icon',(Join-Path $fastShotRoot 'assets\fastshot.ico'),
+        '--splashImage',(Join-Path $fastShotRoot 'assets\installer-splash.png'),
+        '--splashProgressColor','#7C3AED','--releaseNotes',$releaseNotes,
+        '--shortcuts','StartMenuRoot','--skip-updates','--legacyConsole')
+    if ($AzureTrustedSignFile) { $vpkArgs += @('--azureTrustedSignFile',[IO.Path]::GetFullPath($AzureTrustedSignFile)) }
+    if ($SignParams) { $vpkArgs += @('--signParams',$SignParams) }
+    if ($SignTemplate) { $vpkArgs += @('--signTemplate',$SignTemplate) }
+    & $dotnet @vpkArgs
+    if ($LASTEXITCODE -ne 0) { throw 'Velopack packaging failed' }
+    # Keep one stable installer URL for the README and release download button.
+    $setup = Get-ChildItem -LiteralPath $destination -Filter '*-Setup.exe' -File
+    if (@($setup).Count -ne 1) { throw 'Expected exactly one Velopack installer' }
+    if ($setup.Name -ne 'FastShot-Setup.exe') { Rename-Item -LiteralPath $setup.FullName -NewName 'FastShot-Setup.exe' }
+    $inventoryPath = Join-Path $destination 'assets.win.json'
+    if (Test-Path -LiteralPath $inventoryPath) {
+        $inventory = [IO.File]::ReadAllText($inventoryPath).Replace(('"'+$setup.Name+'"'),'"FastShot-Setup.exe"')
+        [IO.File]::WriteAllText($inventoryPath,$inventory,[Text.UTF8Encoding]::new($false))
+    }
+    Copy-Item -LiteralPath $noticesPath -Destination (Join-Path $destination 'THIRD_PARTY_NOTICES.txt')
+    if ($RequireSigning -or $signingProviders.Count -eq 1) {
+        & (Join-Path $PSScriptRoot 'verify-release-signatures.ps1') -Directory $destination
+    }
+    $releaseFiles = @(Get-ChildItem -LiteralPath $destination -File | Where-Object { $_.Name -ne 'RELEASE_NOTES.md' } | Sort-Object Name)
+    $checksumLines = foreach ($asset in $releaseFiles) {
+        $hash = (Get-FileHash -LiteralPath $asset.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        "$hash  $($asset.Name)"
     }
     $checksums = Join-Path $destination 'SHA256SUMS.txt'
     Set-Content -LiteralPath $checksums -Value $checksumLines -Encoding ASCII
-    Get-Item -LiteralPath @($executable,$archive,$noticesPath,$checksums) | Select-Object Name,Length
+    Get-ChildItem -LiteralPath $destination -File | Select-Object Name,Length
     Write-Output "Release files: $destination"
 }
 finally { Pop-Location }

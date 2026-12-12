@@ -6,6 +6,7 @@ mod capture_input;
 mod clipboard;
 mod copy_notification;
 mod document;
+mod installation;
 mod memory_profile;
 mod native;
 mod ocr;
@@ -119,41 +120,8 @@ fn run() -> Result<()> {
     if arguments.first().map(String::as_str) == Some("--memory-graphics-probe") {
         return memory_profile::graphics_probe();
     }
-    if arguments.first().map(String::as_str) == Some("--apply-update") {
-        return updates::apply_update(
-            arguments
-                .get(1)
-                .context("Не указан файл обновления")?
-                .as_ref(),
-        );
-    }
-    if arguments.first().map(String::as_str) == Some("--rollback-update") {
-        return updates::rollback_update(
-            arguments
-                .get(1)
-                .context("Не указан файл восстановления")?
-                .as_ref(),
-            arguments
-                .get(2)
-                .context("Не указан прежний процесс")?
-                .parse()?,
-        );
-    }
-    if arguments.first().map(String::as_str) == Some("--update-trial") {
-        updates::prepare_trial(
-            arguments
-                .get(1)
-                .context("Не указана папка обновления")?
-                .into(),
-        )?;
-    }
-    if arguments.first().map(String::as_str) == Some("--cleanup-update") {
-        updates::cleanup_after_restart(
-            arguments
-                .get(1)
-                .context("Не указана папка обновления")?
-                .into(),
-        );
+    if arguments.iter().any(|argument| argument == "--welcome") {
+        return installation::welcome();
     }
     if arguments
         .iter()
@@ -195,13 +163,7 @@ fn run() -> Result<()> {
         return native::quick_capture(&settings);
     }
     if !demo && !capture_mode && !detach && !smoke {
-        return native::run_tray(
-            settings,
-            !matches!(
-                arguments.first().map(String::as_str),
-                Some("--cleanup-update" | "--update-trial")
-            ),
-        );
+        return native::run_tray(settings, !installation::restarted());
     }
     let _ocr_runtime = memory_profile::within(memory_profile::Part::OcrRuntime, ocr::Runtime::new)?;
     memory_profile::mark("ocr_runtime_ready");
@@ -280,6 +242,7 @@ fn run() -> Result<()> {
 }
 
 fn main() {
+    installation::bootstrap();
     memory_profile::mark("entry");
     let result = run();
     memory_profile::mark("run_finished");
@@ -287,12 +250,7 @@ fn main() {
         if std::env::args().any(|argument| {
             matches!(
                 argument.as_str(),
-                "--smoke-check"
-                    | "--translation-smoke-check"
-                    | "--update-smoke-check"
-                    | "--apply-update"
-                    | "--rollback-update"
-                    | "--update-trial"
+                "--smoke-check" | "--translation-smoke-check" | "--update-smoke-check"
             )
         }) {
             eprintln!("{error:#}");

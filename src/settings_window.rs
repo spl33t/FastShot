@@ -535,7 +535,7 @@ impl Window {
         if let Some(updater) = &mut self.updater {
             updater.tick(self.settings.auto_update);
             if updater.ready_for_manual_install(false) {
-                match updater.launch_requested(vec![std::process::id()], true) {
+                match updater.launch_requested(true) {
                     Ok(()) => {
                         unsafe {
                             let _ = DestroyWindow(self.window);
@@ -560,10 +560,14 @@ impl Window {
         self.update_display = display;
         unsafe {
             let _ = SetWindowTextW(self.control(UPDATE_STATUS), &HSTRING::from(&status.message));
-            let _ = EnableWindow(self.control(CHECK_UPDATE), !status.busy());
+            let _ = EnableWindow(
+                self.control(CHECK_UPDATE),
+                status.installed && !status.busy(),
+            );
             let _ = EnableWindow(
                 self.control(INSTALL_UPDATE),
-                (!status.busy() || status.phase == updates::Phase::Ready)
+                status.installed
+                    && (!status.busy() || status.phase == updates::Phase::Ready)
                     && status
                         .release
                         .as_ref()
@@ -576,6 +580,15 @@ impl Window {
                 );
                 let _ =
                     SetWindowTextW(self.control(RELEASE_NOTES), &HSTRING::from(release.notes()));
+            } else {
+                let _ = SetWindowTextW(
+                    self.control(RELEASE_TITLE),
+                    &HSTRING::from(format!("Что нового в v{}", env!("CARGO_PKG_VERSION"))),
+                );
+                let _ = SetWindowTextW(
+                    self.control(RELEASE_NOTES),
+                    &HSTRING::from(updates::installed_notes()),
+                );
             }
         }
     }
@@ -827,6 +840,7 @@ pub fn run() -> Result<()> {
         let class = WNDCLASSW {
             lpfnWndProc: Some(procedure),
             hInstance: GetModuleHandleW(None)?.into(),
+            hIcon: native::application_icon(GetSystemMetrics(SM_CXICON))?,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             hbrBackground: GetSysColorBrush(COLOR_BTNFACE),
             lpszClassName: w!("FastShotSettings"),

@@ -35,6 +35,7 @@ jobs:
     env:
       RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
       PUBLISH_RELEASE: ${{ github.event_name == 'push' || inputs.publish }}
+      REQUIRE_SIGNING: ${{ vars.FASTSHOT_REQUIRE_SIGNING == 'true' }}
       RUST_TOOLCHAIN: '1.99.1'
       CARGO_TARGET_DIR: target/overlay
       CARGO_TERM_COLOR: always
@@ -73,6 +74,11 @@ jobs:
           rustup default $env:RUST_TOOLCHAIN
           if ($LASTEXITCODE -ne 0) { throw 'Could not select the release toolchain' }
 
+      - name: Install .NET SDK for the pinned Velopack CLI
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: '8.0.x'
+
       - name: Cache Rust dependencies
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
@@ -109,8 +115,28 @@ jobs:
       - name: Run tests
         run: cargo test --locked
 
-      - name: Build and package portable release
-        run: ./tools/build-release.ps1
+      - name: Build and package the Velopack installer
+        env:
+          FASTSHOT_AZURE_SIGNING_METADATA_JSON: ${{ secrets.FASTSHOT_AZURE_SIGNING_METADATA_JSON }}
+          AZURE_TENANT_ID: ${{ secrets.FASTSHOT_AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.FASTSHOT_AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.FASTSHOT_AZURE_CLIENT_SECRET }}
+          FASTSHOT_SIGN_PARAMS: ${{ secrets.FASTSHOT_SIGN_PARAMS }}
+          FASTSHOT_SIGN_TEMPLATE: ${{ secrets.FASTSHOT_SIGN_TEMPLATE }}
+          FASTSHOT_SIGNING_SUBJECT: ${{ vars.FASTSHOT_SIGNING_SUBJECT }}
+        run: |
+          if ($env:FASTSHOT_AZURE_SIGNING_METADATA_JSON) {
+            $metadata = Join-Path $env:RUNNER_TEMP 'fastshot-signing-metadata.json'
+            [IO.File]::WriteAllText($metadata,$env:FASTSHOT_AZURE_SIGNING_METADATA_JSON,[Text.UTF8Encoding]::new($false))
+            $env:FASTSHOT_AZURE_SIGNING_METADATA = $metadata
+          }
+          try {
+            ./tools/build-release.ps1 -RequireSigning:($env:REQUIRE_SIGNING -eq 'true')
+          } finally {
+            if ($env:FASTSHOT_AZURE_SIGNING_METADATA -and (Test-Path -LiteralPath $env:FASTSHOT_AZURE_SIGNING_METADATA)) {
+              Remove-Item -LiteralPath $env:FASTSHOT_AZURE_SIGNING_METADATA -Force
+            }
+          }
 
       - name: Verify package and record build provenance
         run: ../.github/scripts/prepare-release.ps1
