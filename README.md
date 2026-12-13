@@ -2,11 +2,11 @@
 
 Скриншоты, запись видео, пометки и распознавание текста для Windows.
 
+![Интерфейс FastShot](docs/app-present.png)
+
 **[Установить FastShot для Windows 10/11](https://github.com/spl33t/FastShot/releases/latest/download/FastShot-Setup.exe)**
 
 Запустите установщик. FastShot работает в трее и запускается вместе с Windows.
-
-![Панель инструментов FastShot](docs/toolbar.png)
 
 ## Возможности
 
