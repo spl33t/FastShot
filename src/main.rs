@@ -6,6 +6,7 @@ mod capture_input;
 mod clipboard;
 mod copy_notification;
 mod document;
+mod image_search;
 mod installation;
 mod memory_profile;
 mod native;
@@ -14,8 +15,10 @@ mod ocr_selection;
 mod overlay_layout;
 mod overlay_window;
 mod qr;
+mod recording;
 mod settings;
 mod settings_window;
+mod steps;
 mod stroke_preview;
 mod translation;
 mod updates;
@@ -116,6 +119,35 @@ fn smoke_check() -> Result<()> {
 
 fn run() -> Result<()> {
     let arguments: Vec<_> = std::env::args().skip(1).collect();
+    if arguments.first().map(String::as_str) == Some("--image-search-smoke-check") {
+        return image_search::smoke_check(arguments.get(1).map(std::path::Path::new));
+    }
+    if arguments.first().map(String::as_str) == Some("--notification-preview") {
+        let directory = arguments
+            .get(1)
+            .context("Укажите папку предпросмотра уведомлений")?;
+        return copy_notification::preview(std::path::Path::new(directory));
+    }
+    if arguments.first().map(String::as_str) == Some("--recording-device-list") {
+        let devices = recording::microphones()?;
+        println!(
+            "{}",
+            serde_json::to_string(
+                &devices
+                    .iter()
+                    .map(|device| serde_json::json!({"id": device.id, "name": device.name}))
+                    .collect::<Vec<_>>()
+            )?
+        );
+        return Ok(());
+    }
+    if arguments.first().map(String::as_str) == Some("--recording-smoke-check") {
+        let output = arguments
+            .get(1)
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| "artifacts/recording-encoders".into());
+        return recording::encoding_smoke_check(&output);
+    }
     #[cfg(feature = "memory-profile")]
     if arguments.first().map(String::as_str) == Some("--memory-graphics-probe") {
         return memory_profile::graphics_probe();
@@ -148,6 +180,7 @@ fn run() -> Result<()> {
     let demo = arguments.iter().any(|argument| argument == "--demo");
     let capture_mode = arguments.iter().any(|argument| argument == "--capture");
     let detach = arguments.iter().any(|argument| argument == "--detach");
+    let video = arguments.iter().any(|argument| argument == "--video");
     let smoke = arguments.iter().any(|argument| argument == "--smoke-check");
     if arguments.iter().any(|argument| argument == "--settings") {
         return settings_window::run();
@@ -162,7 +195,7 @@ fn run() -> Result<()> {
     {
         return native::quick_capture(&settings);
     }
-    if !demo && !capture_mode && !detach && !smoke {
+    if !demo && !capture_mode && !detach && !video && !smoke {
         return native::run_tray(settings, !installation::restarted());
     }
     let _ocr_runtime = memory_profile::within(memory_profile::Part::OcrRuntime, ocr::Runtime::new)?;
@@ -250,7 +283,12 @@ fn main() {
         if std::env::args().any(|argument| {
             matches!(
                 argument.as_str(),
-                "--smoke-check" | "--translation-smoke-check" | "--update-smoke-check"
+                "--smoke-check"
+                    | "--translation-smoke-check"
+                    | "--image-search-smoke-check"
+                    | "--update-smoke-check"
+                    | "--recording-smoke-check"
+                    | "--recording-device-list"
             )
         }) {
             eprintln!("{error:#}");

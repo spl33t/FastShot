@@ -159,6 +159,46 @@ pub fn size_label_position(selection: Rect, size: Vec2, screen: Rect) -> Pos2 {
     Pos2::new(x, y)
 }
 
+pub fn size_label_placement(
+    selection: Rect,
+    size: Vec2,
+    screen: Rect,
+    avoid: &[Rect],
+) -> Option<Pos2> {
+    let preferred = size_label_position(selection, size, screen);
+    let clear = |position: Pos2| {
+        let rect = Rect::from_min_size(position, size);
+        screen.contains_rect(rect)
+            && avoid
+                .iter()
+                .all(|other| !rect.intersects(other.expand(4.0)))
+    };
+    if clear(preferred) {
+        return Some(preferred);
+    }
+    // A collision sends the label straight inside the crop. Do not search for
+    // another outside position alongside the toolbar.
+    let inside = selection.intersect(screen).shrink(4.0);
+    if inside.width() < size.x || inside.height() < size.y {
+        return None;
+    }
+    let mut xs = vec![inside.left(), inside.right() - size.x];
+    let mut ys = vec![inside.top(), inside.bottom() - size.y];
+    for other in avoid {
+        xs.extend([other.left() - size.x - 5.0, other.right() + 5.0]);
+        ys.extend([other.top() - size.y - 5.0, other.bottom() + 5.0]);
+    }
+    xs.into_iter()
+        .flat_map(|x| ys.iter().map(move |&y| Pos2::new(x, y)))
+        .filter(|&position| {
+            clear(position) && inside.contains_rect(Rect::from_min_size(position, size))
+        })
+        .min_by(|a, b| {
+            a.distance_sq(inside.min)
+                .total_cmp(&b.distance_sq(inside.min))
+        })
+}
+
 pub fn resize_handle_at(rect: Rect, point: Pos2) -> Option<usize> {
     const TOLERANCE: f32 = 6.0;
     if !rect.expand(TOLERANCE).contains(point) {
@@ -240,6 +280,50 @@ pub fn resize(rect: Rect, handle: usize, delta: Vec2, screen: Rect) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_label_collision_jumps_inside_the_crop_instead_of_sliding_outside() {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1040.0, 620.0));
+        let crop = Rect::from_min_size(Pos2::new(300.0, 200.0), Vec2::new(500.0, 250.0));
+        let size = Vec2::new(90.0, 26.0);
+        assert_eq!(
+            size_label_placement(crop, size, screen, &[]),
+            Some(Pos2::new(300.0, 170.0))
+        );
+        let obstacle = Rect::from_min_max(Pos2::new(290.0, 160.0), Pos2::new(500.0, 199.0));
+        assert_eq!(
+            size_label_placement(crop, size, screen, &[obstacle]),
+            Some(Pos2::new(304.0, 204.0))
+        );
+        let tiny = Rect::from_min_size(Pos2::new(300.0, 200.0), Vec2::splat(10.0));
+        assert!(size_label_placement(tiny, size, screen, &[obstacle]).is_none());
+    }
+    #[test]
+    fn size_label_avoids_the_entire_palette_and_text_editor_on_each_monitor() {
+        for origin in [Pos2::ZERO, Pos2::new(-1200.0, -200.0)] {
+            let screen = Rect::from_min_size(origin, Vec2::new(1040.0, 620.0));
+            for crop in [
+                screen,
+                Rect::from_min_size(origin + Vec2::new(300.0, 200.0), Vec2::new(500.0, 250.0)),
+            ] {
+                let size = Vec2::new(90.0, 26.0);
+                let previous = size_label_position(crop, size, screen);
+                let palette =
+                    Rect::from_min_size(previous, Vec2::new(288.0, 330.0)).intersect(screen);
+                let editor =
+                    Rect::from_min_size(origin + Vec2::new(100.0, 30.0), Vec2::new(250.0, 100.0));
+                let position =
+                    size_label_placement(crop, size, screen, &[palette, editor]).unwrap();
+                let rect = Rect::from_min_size(position, size);
+                assert!(screen.contains_rect(rect));
+                assert!(
+                    !rect.intersects(palette.expand(4.0)) && !rect.intersects(editor.expand(4.0))
+                );
+            }
+            assert!(
+                size_label_placement(screen, Vec2::new(90.0, 26.0), screen, &[screen]).is_none()
+            );
+        }
+    }
     #[test]
     fn fixes_size_label_jumps_inside_instead_of_sliding_against_the_screen_edge() {
         let screen = Rect::from_min_max(Pos2::new(-1200.0, -200.0), Pos2::new(0.0, 500.0));

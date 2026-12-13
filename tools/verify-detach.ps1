@@ -79,11 +79,13 @@ public static class DetachProbe {
    fixture.Shown+=(s,e)=>{FixtureWindow=fixture.Handle;SetWindowPos(fixture.Handle,IntPtr.Zero,0,0,1040,620,0x14);SetForegroundWindow(fixture.Handle);timer.Start();ready.Set();};Application.Run(fixture);timer.Dispose();
   }catch(Exception e){Error=e.ToString();ready.Set();}
  });fixtureThread.IsBackground=true;fixtureThread.SetApartmentState(ApartmentState.STA);fixtureThread.Start();if(!ready.WaitOne(5000))throw new Exception("Fixture did not start");if(Error!=null)throw new Exception(Error);}
+ public static void CoverDesktop(){fixture.Invoke(new Action(()=>{fixture.Location=SystemInformation.VirtualScreen.Location;fixture.ClientSize=SystemInformation.VirtualScreen.Size;}));}
+ public static void ResizeFixture(int width,int height){fixture.Invoke(new Action(()=>fixture.ClientSize=new Size(width,height)));}
  public static void FinalFrame(){fixture.Invoke(new Action(()=>{final=true;block.BackColor=Color.FromArgb(25,175,95);}));}
  public static void FixtureCursor(){CheckInput();fixture.Invoke(new Action(()=>fixture.Cursor=Cursors.Cross));}
  public static void OtherFrame(){fixture.Invoke(new Action(()=>{final=true;block.BackColor=Color.FromArgb(200,80,30);}));}
  public static void StopFixture(){if(fixture!=null&&!fixture.IsDisposed)fixture.BeginInvoke(new Action(()=>fixture.Close()));if(fixtureThread!=null)fixtureThread.Join(2000);}
- public static IntPtr Find(uint wanted,bool palette){IntPtr found=IntPtr.Zero;EnumWindows((window,p)=>{uint process;GetWindowThreadProcessId(window,out process);if(process==wanted){var name=new StringBuilder(128);GetClassNameW(window,name,128);var title=new StringBuilder(256);GetWindowTextW(window,title,256);if(name.ToString()=="Window Class"&&((!palette&&title.ToString()=="FastShot")||(palette&&title.ToString()!="FastShot"&&IsWindowVisible(window)))){found=window;return false;}}return true;},IntPtr.Zero);return found;}
+ public static IntPtr Find(uint wanted,bool palette){IntPtr found=IntPtr.Zero;EnumWindows((window,p)=>{uint process;GetWindowThreadProcessId(window,out process);if(process==wanted){var name=new StringBuilder(128);GetClassNameW(window,name,128);var title=new StringBuilder(256);GetWindowTextW(window,title,256);if(name.ToString()=="Window Class"&&((!palette&&title.ToString()=="FastShot")||(palette&&title.ToString()=="FastShot \u2014 \u0418\u043d\u0441\u0442\u0440\u0443\u043c\u0435\u043d\u0442\u044b"&&IsWindowVisible(window)))){found=window;return false;}}return true;},IntPtr.Zero);return found;}
  public static void Move(int x,int y){SetCursorPos(x,y);}
  public static CURSORINFO Cursor(){var result=new CURSORINFO{Size=Marshal.SizeOf(typeof(CURSORINFO))};if(!GetCursorInfo(ref result))throw new Exception("GetCursorInfo failed");return result;}
  public static int BrushSize(){var cursor=Cursor();if((cursor.Flags&1)==0)throw new Exception("Brush cursor is hidden");ICONINFO icon;if(!GetIconInfo(cursor.Cursor,out icon))throw new Exception("GetIconInfo failed");try{BITMAP bitmap;if(GetObjectW(icon.Color,Marshal.SizeOf(typeof(BITMAP)),out bitmap)==0)throw new Exception("Cursor has no color bitmap");if(icon.IsIcon!=0||bitmap.Width!=bitmap.Height||bitmap.Width!=icon.HotX*2+1||icon.HotX!=icon.HotY)throw new Exception("Cursor hotspot is not centered on the brush");return bitmap.Width;}finally{DeleteObject(icon.Mask);DeleteObject(icon.Color);}}
@@ -99,6 +101,7 @@ public static class DetachProbe {
    if(SendInput(1,new[]{input},Marshal.SizeOf(typeof(INPUT)))!=1)throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
   }
  }
+ public static void Approach(int x,int y){var start=Cursor().Position;for(int step=1;step<=8;step++){MoveUncoalesced(start.X+(x-start.X)*step/8,start.Y+(y-start.Y)*step/8);Thread.Sleep(8);}}
  public static void PaletteClick(IntPtr window,int x,int y){
   var point=PalettePoint(window,x,y);var start=Cursor().Position;
   // Follow a physical pointer path. Teleporting to the previous client position
@@ -108,7 +111,7 @@ public static class DetachProbe {
   MoveUncoalesced(point.X,point.Y);
   Click(point.X,point.Y);
  }
- public static void Drag(int x,int y,int endX,int endY){Move(x,y);Thread.Sleep(50);mouse_event(2,0,0,0,UIntPtr.Zero);try{for(int step=1;step<=20;step++){Move(x+(endX-x)*step/20,y+(endY-y)*step/20);Thread.Sleep(12);}}finally{mouse_event(4,0,0,0,UIntPtr.Zero);}}
+ public static void Drag(int x,int y,int endX,int endY){Move(x,y);Thread.Sleep(50);var target=WindowAt(x,y);mouse_event(2,0,0,0,UIntPtr.Zero);try{bool captured=false;for(int poll=0;poll<50;poll++){CheckInput();if(MouseCapture(target)!=IntPtr.Zero){captured=true;break;}Thread.Sleep(10);}if(!captured)throw new Exception("The drag target did not capture the pressed mouse button");for(int step=1;step<=20;step++){Move(x+(endX-x)*step/20,y+(endY-y)*step/20);Thread.Sleep(12);}}finally{mouse_event(4,0,0,0,UIntPtr.Zero);}}
  public sealed class WindowDragEvidence {public POINT PointerAtStart,PointerAtEnd;public RECT WindowAtStart;public int ExpectedLeft,ExpectedTop;}
  public static WindowDragEvidence LastWindowDrag;
  public static void DragWindow(IntPtr window,int gripX,int gripY,int left,int top){
@@ -132,7 +135,12 @@ public static class DetachProbe {
  public static void Escape(){keybd_event(27,0,0,UIntPtr.Zero);keybd_event(27,0,2,UIntPtr.Zero);}
  public static bool ActivateFixture(){keybd_event(18,0,0,UIntPtr.Zero);keybd_event(18,0,2,UIntPtr.Zero);return SetForegroundWindow(FixtureWindow);}
  public static Color Pixel(int x,int y){using(var image=new Bitmap(1,1)){using(var g=Graphics.FromImage(image))g.CopyFromScreen(x,y,0,0,new Size(1,1));return image.GetPixel(0,0);}}
+ [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr window);
+ [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr window,IntPtr dc);
+ [DllImport("gdi32.dll",SetLastError=true)] static extern bool BitBlt(IntPtr target,int x,int y,int width,int height,IntPtr source,int sourceX,int sourceY,uint operation);
+ public static Color PixelComposite(int x,int y){using(var image=new Bitmap(1,1)){using(var g=Graphics.FromImage(image)){var target=g.GetHdc();var source=GetDC(IntPtr.Zero);try{if(!BitBlt(target,0,0,1,1,source,x,y,0x40cc0020u))throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());}finally{ReleaseDC(IntPtr.Zero,source);g.ReleaseHdc(target);}}return image.GetPixel(0,0);}}
  public static void Screenshot(string path){using(var image=new Bitmap(1040,620)){using(var g=Graphics.FromImage(image))g.CopyFromScreen(0,0,0,0,image.Size);image.Save(path);}}
+ public static void ScreenshotWindow(IntPtr window,string path){RECT rect;GetWindowRect(window,out rect);using(var image=new Bitmap(rect.Right-rect.Left,rect.Bottom-rect.Top)){using(var g=Graphics.FromImage(image))g.CopyFromScreen(rect.Left,rect.Top,0,0,image.Size);image.Save(path);}}
 }
 '@
 [void][DetachProbe]::SetThreadDpiAwarenessContext([IntPtr](-4))
@@ -147,6 +155,19 @@ function Wait-Until([scriptblock]$Condition,[string]$Description) {
     $taskDeadline=[DateTime]::UtcNow.AddSeconds(12)
     do {$taskInteractiveSession.RequireActive();if (& $Condition) {return};Start-Sleep -Milliseconds 70} while([DateTime]::UtcNow -lt $taskDeadline)
     throw "Timed out: $Description"
+}
+function Wait-SavedPng([int]$Count) {
+    Wait-Until {
+        $files=@(Get-ChildItem -LiteralPath $taskPng -Filter '*.png' -File -ErrorAction SilentlyContinue)
+        if($files.Count -ne $Count){return $false}
+        try{foreach($file in $files){$stream=[IO.File]::Open($file.FullName,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::None);$stream.Dispose()};return $true}catch{return $false}
+    } 'the complete current-frame PNG'
+    if($taskProcess.HasExited){throw 'Saving a live frame closed the capture'}
+}
+function Close-TestCapture {
+    [void][DetachProbe]::PostMessageW($taskWindow,0x10,[IntPtr]::Zero,[IntPtr]::Zero)
+    if(-not $taskProcess.WaitForExit(7000)){throw 'The test capture did not close after the explicit close request'}
+    if($taskProcess.ExitCode -ne 0){throw "Test capture failed: $($taskProcess.ExitCode)"}
 }
 $taskInteractiveSession = New-InteractiveTestSession
 Connect-InteractiveInputGuard $taskInteractiveSession ([DetachProbe])
@@ -220,9 +241,8 @@ Invoke-InteractiveScenario $taskInteractiveSession 'Detach: рисование, 
     $taskFinal=[DetachProbe]::Pixel(350,200)
     if ($taskFinal.G -ne 175) { throw 'Final live frame is not visible' }
     [DetachProbe]::Screenshot((Join-Path $taskOutput 'live-draw.png'))
-    [DetachProbe]::PaletteClick($taskPalette,91,43)
-    if (-not $taskProcess.WaitForExit(7000)) { throw 'Saving the live frame did not close the capture' }
-    if ($taskProcess.ExitCode -ne 0) { throw "Detach process failed: $($taskProcess.ExitCode)" }
+    [DetachProbe]::PaletteClick($taskPalette,139,43)
+    Wait-SavedPng 1
     $taskFiles=@(Get-ChildItem -LiteralPath $taskPng -Filter '*.png' -File)
     if ($taskFiles.Count -ne 1) { throw 'Expected one saved PNG' }
     $taskImage=[Drawing.Bitmap]::new($taskFiles[0].FullName)
@@ -236,6 +256,7 @@ Invoke-InteractiveScenario $taskInteractiveSession 'Detach: рисование, 
         if ($taskPixel.R -ne 240 -or $taskPixel.G -ne 245 -or $taskPixel.B -ne 251) { throw 'Floating palette leaked into saved PNG' }
     } finally { $taskImage.Dispose() }
     Write-Output 'Save captures the current desktop, composites annotations once and excludes the palette: OK'
+    Close-TestCapture
     $taskProcess=Start-InteractiveProcess -Session $taskInteractiveSession -FilePath ([IO.Path]::GetFullPath($Executable)) -ArgumentList '--demo','--detach' -WindowStyle Hidden -PassThru
     $null=$taskProcess.Handle
     Wait-Until { [DetachProbe]::Find($taskProcess.Id,$true) -ne [IntPtr]::Zero } 'second live palette'
@@ -281,9 +302,8 @@ Invoke-InteractiveScenario $taskInteractiveSession 'Detach: рисование, 
     Wait-Until { ([DetachProbe]::GetWindowLongPtrW($taskWindow,-20).ToInt64() -band 0x20) -ne 0 } 'detach from cropped selection'
     Start-Sleep -Milliseconds 250
     $taskPalette=[DetachProbe]::Find($taskProcess.Id,$true)
-    [DetachProbe]::PaletteClick($taskPalette,91,43)
-    if (-not $taskProcess.WaitForExit(7000)) { throw 'Full-screen export did not close the capture' }
-    if ($taskProcess.ExitCode -ne 0) { throw 'Full-screen export failed' }
+    [DetachProbe]::PaletteClick($taskPalette,139,43)
+    Wait-SavedPng 2
     $taskFiles=@(Get-ChildItem -LiteralPath $taskPng -Filter '*.png' -File | Sort-Object LastWriteTimeUtc)
     if ($taskFiles.Count -ne 2) { throw 'Expected a second saved PNG after entering from the crop' }
     $taskImage=[Drawing.Bitmap]::new($taskFiles[-1].FullName)
@@ -293,6 +313,7 @@ Invoke-InteractiveScenario $taskInteractiveSession 'Detach: рисование, 
         if ($taskPixel.R -ne 240 -or $taskPixel.G -ne 245 -or $taskPixel.B -ne 251) { throw 'The area outside the previous crop is missing or contaminated' }
     } finally { $taskImage.Dispose() }
     Write-Output 'Entering Detach from a small crop saves the full screen, including pixels outside that crop: OK'
+    Close-TestCapture
     # Explicitly leaving Detach restores the original 810x435 region and its offset.
     [DetachProbe]::FinalFrame()
     [void][DetachProbe]::SetWindowPos([DetachProbe]::FixtureWindow,[IntPtr]::Zero,0,0,1040,620,0x50)
@@ -313,7 +334,7 @@ Invoke-InteractiveScenario $taskInteractiveSession 'Detach: рисование, 
     [DetachProbe]::Screenshot((Join-Path $taskOutput 'before-restored-selection-check.png'))
     Wait-Until { ([DetachProbe]::GetWindowLongPtrW($taskWindow,-20).ToInt64() -band 0x20) -eq 0 } 'restored frozen selection'
     Start-Sleep -Milliseconds 150
-    [DetachProbe]::PaletteClick($taskPalette,91,43)
+    [DetachProbe]::PaletteClick($taskPalette,139,43)
     if (-not $taskProcess.WaitForExit(7000)) { throw 'Saving the restored crop did not close the capture' }
     if ($taskProcess.ExitCode -ne 0) { throw 'Saving the restored crop failed' }
     $taskFiles=@(Get-ChildItem -LiteralPath $taskPng -Filter '*.png' -File | Sort-Object LastWriteTimeUtc)

@@ -49,7 +49,7 @@ try {
    [DetachProbe]::PaletteClick($palette,39,15)
    $penPoint=[DetachProbe]::PalettePoint($palette,39,15)
    Wait-Editor { $point=[DetachProbe]::PalettePoint($palette,39,15);$pixel=[DetachProbe]::Pixel($point.X,$point.Y);$pixel.R -eq 208 -and $pixel.G -eq 219 -and $pixel.B -eq 238 } 'Pen selected'
-   [DetachProbe]::PaletteClick($palette,183,15)
+   [DetachProbe]::PaletteClick($palette,206,15)
    Wait-Editor { (Palette-Height) -gt 200 } 'color picker expanded'
    [DetachProbe]::Escape()
    Wait-Editor { (Palette-Height) -lt 200 } 'color picker closed'

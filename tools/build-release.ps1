@@ -77,7 +77,7 @@ The first launch confirms installation and explains the capture shortcuts.
 No administrator rights, .NET runtime or Visual C++ Redistributable is required.
 
 Ctrl+F12: freeze the desktop and select a screenshot region.
-V/P/L/A/R/H/T: move, pen, line, arrow, rectangle, highlighter, text.
+V/P/L/A/R/H/T/N: move, pen, line, arrow, rectangle, highlighter, text, numbered steps.
 Tools work across the whole screen. Only the selected crop is exported.
 Text: click for automatic sizing, or drag to set the field dimensions.
 Ctrl+Z / Ctrl+Y: undo / redo. Ctrl+C: copy image. Ctrl+S: save PNG.
@@ -90,7 +90,9 @@ Windows OCR language component. Russian and English were tested.
 The OCR button also reads QR codes locally, without Windows OCR languages.
 Select a code on the screenshot or in the panel. Ctrl+C copies its contents.
 HTTP/HTTPS links open only with the explicit Open link button.
-No screenshots are uploaded to a remote service.
+OCR and QR recognition run locally. The image search button sends the selected
+image with annotations to Google Lens through your browser when you use it.
+Text translation uses Google Translate and requires an internet connection.
 
 Right-click the tray icon -> Settings for a native Windows preferences window.
 General: start with Windows, screenshot folder, autosave and its timing.
@@ -115,6 +117,11 @@ The canvas and tools restore their position above other normal topmost windows,
 including floating video windows, without polling or stealing keyboard focus.
 In live mode the first tool controls underlying windows; choose a brush to draw.
 Saving captures the current desktop without the floating toolbar.
+The camera button records a region as MP4 (H.264/AAC) or silent GIF.
+Recording requires Windows 10 version 2004 or later; no external FFmpeg is needed.
+System audio and the selected microphone can be toggled independently, even
+while paused. Annotations remain editable and are included in the video.
+Ctrl+C and Ctrl+S export a fresh annotated frame without closing the editor.
 
 Current limitations:
 - Screenshot and annotation state is not persisted between captures.

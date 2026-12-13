@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FastShot — поиск по картинке</title>
+<style>
+body{margin:0;min-height:100vh;display:grid;place-items:center;background:#fafafd;color:#232030;font:16px system-ui,"Segoe UI",sans-serif}
+main{max-width:420px;padding:36px;text-align:center}small{color:#7137e1;font-weight:600}h1{font-size:22px;font-weight:600}p{color:#6a6678;line-height:1.5}
+button{border:0;border-radius:8px;padding:12px 18px;background:#7137e1;color:white;font:inherit;cursor:pointer}[hidden]{display:none!important}
+</style>
+<main><small>FastShot</small><h1 id="status">Открываем Google Lens…</h1><p id="detail">Подождите несколько секунд.</p><button id="retry" hidden>Открыть Google Lens</button><noscript>Для поиска нужен JavaScript в браузере.</noscript></main>
+<form id="upload" method="post" enctype="multipart/form-data" hidden>
+<input id="image" type="file" name="encoded_image" accept="image/png">
+<input id="dimensions" type="hidden" name="processed_image_dimensions">
+</form>
+<script id="payload" type="application/json">__FASTSHOT_PAYLOAD__</script>
+<script>
+"use strict";
+function search() {
+  const form = document.getElementById("upload");
+  try {
+    const image = JSON.parse(document.getElementById("payload").textContent);
+    const bytes = Uint8Array.from(atob(image.png), character => character.charCodeAt(0));
+    const transfer = new DataTransfer();
+    transfer.items.add(new File([bytes], "screenshot.png", {type:"image/png"}));
+    document.getElementById("image").files = transfer.files;
+    document.getElementById("dimensions").value = image.width + "," + image.height;
+    form.action = "https://lens.google.com/v3/upload?hl=ru&ep=ccm&st=" + Date.now();
+    document.getElementById("retry").hidden = true;
+    document.getElementById("status").textContent = "Открываем Google Lens…";
+    form.submit();
+  } catch (error) {
+    document.getElementById("status").textContent = "Не удалось открыть поиск";
+    document.getElementById("detail").textContent = "Попробуйте ещё раз или откройте страницу в другом браузере.";
+    document.getElementById("retry").hidden = false;
+  }
+}
+document.getElementById("retry").addEventListener("click", search);
+search();
+</script>
+</html>

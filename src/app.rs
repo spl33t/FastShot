@@ -9,6 +9,7 @@ use crate::{
     overlay_window::Presentation,
     qr,
     settings::{self, Action, AutosaveWhen, Settings},
+    steps::Step,
     stroke_preview, translation,
 };
 use ab_glyph::Font;
@@ -23,7 +24,14 @@ use std::{
     thread,
 };
 
-#[derive(Clone, Copy, PartialEq)]
+mod capture_ui;
+mod color_ui;
+mod hints;
+mod image_search_ui;
+mod video_ui;
+use hints::ResponseHint;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Tool {
     Move,
     Pointer,
@@ -33,6 +41,7 @@ enum Tool {
     Rectangle,
     Highlighter,
     Text,
+    Step,
 }
 #[derive(Clone, Copy, PartialEq)]
 enum ColorTarget {
@@ -47,7 +56,7 @@ fn color_swatch(ui: &mut egui::Ui, color: [u8; 4], help: &str) -> egui::Response
         Color32::from_rgba_unmultiplied(color[0], color[1], color[2], color[3]),
         rect,
     );
-    response.on_hover_text(help)
+    response.hint(help)
 }
 
 #[derive(Clone, Copy)]
@@ -60,11 +69,17 @@ enum Icon {
     Rectangle,
     Highlighter,
     Text,
+    Step,
     Ocr,
     Copy,
     Save,
     Undo,
     Redo,
+    Clear,
+    SystemAudio,
+    Microphone,
+    Video,
+    ImageSearch,
     Close,
     Delete,
     Duplicate,
@@ -86,7 +101,7 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, active: bool, help: &str) -> egui:
         icon,
         active,
     );
-    response.on_hover_text(help)
+    response.hint(help)
 }
 
 fn paint_icon_button(
@@ -97,7 +112,7 @@ fn paint_icon_button(
     icon: Icon,
     active: bool,
 ) {
-    if enabled && (active || hovered) {
+    if active || (enabled && hovered) {
         painter.rect_filled(
             rect,
             2.0,
@@ -108,8 +123,18 @@ fn paint_icon_button(
             },
         );
     }
+    if active && !enabled {
+        painter.rect_stroke(
+            rect,
+            2.0,
+            Stroke::new(1.0_f32, Color32::from_rgb(141, 163, 199)),
+            egui::StrokeKind::Inside,
+        );
+    }
     let color = if enabled {
         Color32::from_rgb(62, 67, 76)
+    } else if active {
+        Color32::from_rgb(115, 134, 166)
     } else {
         Color32::from_rgb(170, 175, 184)
     };
@@ -119,6 +144,48 @@ fn paint_icon_button(
         painter.line_segment([p(a.0, a.1), p(b.0, b.1)], stroke);
     };
     match icon {
+        Icon::SystemAudio => {
+            painter.add(egui::Shape::closed_line(
+                vec![
+                    p(3.0, 8.0),
+                    p(7.0, 8.0),
+                    p(11.0, 4.0),
+                    p(11.0, 18.0),
+                    p(7.0, 14.0),
+                    p(3.0, 14.0),
+                ],
+                stroke,
+            ));
+            painter.add(egui::Shape::line(
+                vec![p(14.0, 7.0), p(16.0, 9.0), p(16.0, 13.0), p(14.0, 15.0)],
+                stroke,
+            ));
+            painter.add(egui::Shape::line(
+                vec![p(17.0, 4.0), p(20.0, 8.0), p(20.0, 14.0), p(17.0, 18.0)],
+                stroke,
+            ));
+        }
+        Icon::Microphone => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(8.0, 3.0), p(14.0, 13.0)),
+                3.0,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            painter.add(egui::Shape::line(
+                vec![
+                    p(5.0, 10.0),
+                    p(5.0, 13.0),
+                    p(8.0, 16.0),
+                    p(14.0, 16.0),
+                    p(17.0, 13.0),
+                    p(17.0, 10.0),
+                ],
+                stroke,
+            ));
+            line((11.0, 16.0), (11.0, 20.0));
+            line((7.0, 20.0), (15.0, 20.0));
+        }
         Icon::Translate => {
             painter.text(
                 p(7.5, 7.5),
@@ -215,6 +282,16 @@ fn paint_icon_button(
             line((11.0, 5.0), (11.0, 18.0));
             line((8.0, 18.0), (14.0, 18.0));
         }
+        Icon::Step => {
+            painter.circle_stroke(rect.center(), 8.0, stroke);
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "1",
+                FontId::proportional(13.0),
+                color,
+            );
+        }
         Icon::AlignLeft | Icon::AlignCenter | Icon::AlignRight => {
             for (row, width) in [14.0, 9.0, 14.0, 9.0].into_iter().enumerate() {
                 let x = match icon {
@@ -290,6 +367,41 @@ fn paint_icon_button(
                 stroke,
             ));
         }
+        Icon::Video => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(3.0, 6.0), p(13.0, 17.0)),
+                1.0,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            painter.add(egui::Shape::closed_line(
+                vec![p(14.0, 9.0), p(19.0, 6.0), p(19.0, 17.0), p(14.0, 14.0)],
+                stroke,
+            ));
+        }
+        Icon::ImageSearch => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(3.0, 4.0), p(16.0, 17.0)),
+                1.5,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            painter.circle_stroke(p(11.5, 12.0), 4.0, stroke);
+            line((14.5, 15.0), (20.0, 20.0));
+            painter.circle_filled(p(6.5, 7.5), 1.0, color);
+        }
+        Icon::Clear => {
+            line((4.0, 6.0), (18.0, 6.0));
+            line((8.0, 6.0), (8.0, 3.0));
+            line((8.0, 3.0), (14.0, 3.0));
+            line((14.0, 3.0), (14.0, 6.0));
+            painter.add(egui::Shape::line(
+                vec![p(6.0, 8.0), p(7.0, 19.0), p(15.0, 19.0), p(16.0, 8.0)],
+                stroke,
+            ));
+            line((9.0, 9.0), (9.5, 16.0));
+            line((13.0, 9.0), (12.5, 16.0));
+        }
         Icon::Close | Icon::Delete => {
             line((6.0, 6.0), (16.0, 16.0));
             line((16.0, 6.0), (6.0, 16.0));
@@ -340,13 +452,41 @@ struct MarkPreview {
     origin: Vec2,
     raster: Option<stroke_preview::Raster>,
 }
+struct StepPreview {
+    step: Step,
+    number: usize,
+    size: Vec2,
+    texture: TextureHandle,
+}
+
 enum Drag {
     Select(Pos2, Option<Rect>),
     TextBox(Pos2, Rect),
     Resize(usize, Pos2, Rect),
     Region(Pos2, Rect),
     Note(usize, Pos2, [f32; 2]),
+    Step(usize, Pos2, [f32; 2]),
     Drawing(usize),
+}
+
+fn constrained_endpoint(kind: MarkKind, start: [f32; 2], point: [f32; 2], shift: bool) -> [f32; 2] {
+    if !shift {
+        return point;
+    }
+    let delta = Vec2::new(point[0] - start[0], point[1] - start[1]);
+    let delta = match kind {
+        MarkKind::Line | MarkKind::Arrow => {
+            let step = std::f32::consts::FRAC_PI_4;
+            let angle = (delta.y.atan2(delta.x) / step).round() * step;
+            Vec2::angled(angle) * delta.length()
+        }
+        MarkKind::Rectangle => {
+            let side = delta.x.abs().max(delta.y.abs());
+            Vec2::new(delta.x.signum() * side, delta.y.signum() * side)
+        }
+        _ => delta,
+    };
+    [start[0] + delta.x, start[1] + delta.y]
 }
 
 #[derive(Clone, Copy)]
@@ -374,21 +514,26 @@ fn palette_id() -> egui::ViewportId {
 }
 
 pub struct ScreenText {
+    video: video_ui::State,
+    image_search: image_search_ui::State,
     document: Document,
-    fonts: Fonts,
+    fonts: Arc<Fonts>,
     background: TextureHandle,
     notes: Vec<NotePreview>,
     marks: Vec<MarkPreview>,
+    steps: Vec<StepPreview>,
     selection: Option<Rect>,
     selection_before_detach: Option<Rect>,
     tool: Tool,
     drag: Option<Drag>,
     text_frame_drag: Option<TextFrameDrag>,
     selected_note: Option<usize>,
+    selected_step: Option<usize>,
     template: TextNote,
     ink: [u8; 4],
     width: f32,
     highlighter_width: f32,
+    step_diameter: f32,
     brush_cursor: Option<BrushCursor>,
     settings: Settings,
     live: bool,
@@ -419,7 +564,8 @@ pub struct ScreenText {
     window: NativeWindow,
     capture_input: Option<CaptureInput>,
     finish_next_frame: bool,
-    copy_notification: Option<bool>,
+    copy_notification: Option<crate::copy_notification::Notice>,
+    last_saved_screenshot: Option<std::path::PathBuf>,
     error: Option<String>,
     demo: bool,
     presentation: Option<Presentation>,
@@ -431,8 +577,12 @@ pub struct ScreenText {
     capture_origin: Vec2,
     monitor_rects: Vec<[i32; 4]>,
     palette_dragging: bool,
+    palette_drag_origin: Option<(Pos2, Pos2)>,
     color_editor: Option<ColorTarget>,
+    color_picker: color_ui::State,
     text_input_rect: Option<Rect>,
+    #[cfg(test)]
+    fullscreen_button: Option<Rect>,
     #[cfg(test)]
     ocr_controls_rect: Option<Rect>,
     #[cfg(test)]
@@ -448,9 +598,13 @@ pub struct ScreenText {
     #[cfg(test)]
     text_button: Option<Rect>,
     #[cfg(test)]
+    step_button: Option<Rect>,
+    #[cfg(test)]
     undo_button: Option<(Rect, bool)>,
     #[cfg(test)]
     redo_button: Option<(Rect, bool)>,
+    #[cfg(test)]
+    clear_button: Option<(Rect, bool)>,
     #[cfg(test)]
     text_controls_rect: Option<Rect>,
     #[cfg(test)]
@@ -486,6 +640,7 @@ impl ScreenText {
         let presentation = Presentation::prepare(owner, window, &capture)?;
         let mut app = Self::create(ctx, capture, fonts, languages, demo, window);
         app.settings = Settings::load()?;
+        app.video.mode = std::env::args().any(|argument| argument == "--video");
         if !demo {
             app.monitor_rects = crate::native::monitor_rects();
         }
@@ -549,17 +704,21 @@ impl ScreenText {
         let (sender, receiver) = mpsc::channel();
         let capture_origin = Vec2::new(capture.x as f32, capture.y as f32);
         Self {
+            video: video_ui::State::default(),
+            image_search: image_search_ui::State::default(),
             document: Document::new(capture.image),
-            fonts,
+            fonts: Arc::new(fonts),
             background,
             notes: Vec::new(),
             marks: Vec::new(),
+            steps: Vec::new(),
             selection: None,
             selection_before_detach: None,
             tool: Tool::Move,
             drag: None,
             text_frame_drag: None,
             selected_note: None,
+            selected_step: None,
             template: TextNote {
                 size: 24.0,
                 color: [244, 37, 48, 255],
@@ -569,6 +728,7 @@ impl ScreenText {
             ink: [244, 37, 48, 255],
             width: 3.0,
             highlighter_width: 18.0,
+            step_diameter: 36.0,
             brush_cursor: None,
             settings: Settings::default(),
             live: false,
@@ -600,6 +760,7 @@ impl ScreenText {
             capture_input: None,
             finish_next_frame: false,
             copy_notification: None,
+            last_saved_screenshot: None,
             error: None,
             demo,
             presentation: None,
@@ -611,8 +772,12 @@ impl ScreenText {
             capture_origin,
             monitor_rects: Vec::new(),
             palette_dragging: false,
+            palette_drag_origin: None,
             color_editor: None,
+            color_picker: color_ui::State::default(),
             text_input_rect: None,
+            #[cfg(test)]
+            fullscreen_button: None,
             #[cfg(test)]
             ocr_controls_rect: None,
             #[cfg(test)]
@@ -628,9 +793,13 @@ impl ScreenText {
             #[cfg(test)]
             text_button: None,
             #[cfg(test)]
+            step_button: None,
+            #[cfg(test)]
             undo_button: None,
             #[cfg(test)]
             redo_button: None,
+            #[cfg(test)]
+            clear_button: None,
             #[cfg(test)]
             text_controls_rect: None,
             #[cfg(test)]
@@ -677,15 +846,31 @@ impl ScreenText {
         Some(image::imageops::crop_imm(&self.document.flatten(&self.fonts), x, y, w, h).to_image())
     }
 
-    fn output_for_action(&mut self, ctx: &egui::Context, screen: Rect) -> Option<RgbaImage> {
-        let full_screen = self.live;
-        if !self.freeze_live(ctx) {
-            return None;
+    fn output_for_action(&mut self, _ctx: &egui::Context, screen: Rect) -> Option<RgbaImage> {
+        if !self.live && !self.video.transparent() {
+            return self.output(screen);
         }
-        if full_screen {
-            Some(self.document.flatten(&self.fonts))
+        let snapshot = match &self.presentation {
+            Some(presentation) => presentation.snapshot(self.settings.include_cursor),
+            None => Ok(self.document.base.clone()),
+        };
+        let snapshot = match snapshot {
+            Ok(image) if image.dimensions() == self.document.base.dimensions() => image,
+            Ok(_) => {
+                self.error = Some("Размер экрана изменился. Начните новый захват.".to_owned());
+                return None;
+            }
+            Err(error) => {
+                self.error = Some(format!("Не удалось получить текущий кадр: {error:#}"));
+                return None;
+            }
+        };
+        let image = self.document.flatten_over(snapshot, &self.fonts);
+        if self.live {
+            Some(image)
         } else {
-            self.output(screen)
+            let (x, y, width, height) = self.crop_bounds(screen)?;
+            Some(image::imageops::crop_imm(&image, x, y, width, height).to_image())
         }
     }
 
@@ -697,7 +882,15 @@ impl ScreenText {
             self.palette_position.get_or_insert(rect.min);
         }
         if self.live {
-            self.freeze_live(ctx);
+            if self.video.mode {
+                self.live = false;
+                self.selection = self.selection_before_detach.take().or(self.selection);
+                self.palette_selection = self.selection;
+                self.select_tool(Tool::Move);
+                ctx.request_repaint();
+            } else {
+                self.freeze_live(ctx);
+            }
         } else if self.selection.is_some() {
             // Live drawing covers the desktop, independent of the crop that
             // was selected in the frozen editor before entering this mode.
@@ -729,6 +922,7 @@ impl ScreenText {
         self.background
             .set(color_image(&self.document.base), TextureOptions::NEAREST);
         self.live = false;
+        self.video.mode = false;
         if self.tool == Tool::Pointer {
             self.select_tool(Tool::Move);
         }
@@ -739,7 +933,7 @@ impl ScreenText {
     }
 
     fn freeze_live(&mut self, ctx: &egui::Context) -> bool {
-        if !self.live {
+        if !self.live && !self.video.mode {
             return true;
         }
         let snapshot = match &self.presentation {
@@ -756,8 +950,12 @@ impl ScreenText {
     }
 
     fn sync_live_input(&mut self, ctx: &egui::Context) {
-        let passthrough = self.live && self.tool == Tool::Pointer;
-        let escape_enabled = !passthrough || self.color_editor.is_some();
+        let desktop = self.live || self.video.transparent();
+        let passthrough = self.selection.is_some()
+            && desktop
+            && ((self.video.active() && !self.video.editing()) || self.tool == Tool::Pointer);
+        let escape_enabled = !(desktop && self.selection.is_some() && self.tool == Tool::Pointer)
+            || self.color_editor.is_some();
         if escape_enabled != self.escape_enabled {
             if let Some(input) = &self.capture_input
                 && let Err(error) = input.set_escape_enabled(escape_enabled)
@@ -781,15 +979,18 @@ impl ScreenText {
         ctx.request_repaint();
     }
     fn copy(&mut self, ctx: &egui::Context, screen: Rect) {
+        let keep_open = self.live || self.video.transparent();
         if let Some(image) = self.output_for_action(ctx, screen) {
-            if self.settings.autosave
-                && self.settings.autosave_when == AutosaveWhen::Copy
-                && let Err(error) = settings::save_screenshot(&image, &self.settings.save_directory)
-            {
-                self.error = Some(format!(
-                    "Не удалось автоматически сохранить снимок: {error:#}"
-                ));
-                return;
+            if self.settings.autosave && self.settings.autosave_when == AutosaveWhen::Copy {
+                match settings::save_screenshot(&image, &self.settings.save_directory) {
+                    Ok(path) => self.last_saved_screenshot = Some(path),
+                    Err(error) => {
+                        self.error = Some(format!(
+                            "Не удалось автоматически сохранить снимок: {error:#}"
+                        ));
+                        return;
+                    }
+                }
             }
             if self.window.0 == 0 {
                 // Windowless egui clients collect platform commands themselves.
@@ -798,13 +999,26 @@ impl ScreenText {
                 self.error = Some(format!("{error:#}"));
                 return;
             } else if self.settings.notify_copy {
-                self.copy_notification = Some(false);
+                let notice = crate::copy_notification::Notice::Copied {
+                    text: false,
+                    saved: self.last_saved_screenshot.clone(),
+                };
+                if keep_open {
+                    crate::native::notify(notice);
+                } else {
+                    self.copy_notification = Some(notice);
+                }
             }
-            self.finish_next_frame = true;
+            self.finish_next_frame = !keep_open;
             ctx.request_repaint();
         }
     }
-    fn close(&self, ctx: &egui::Context) {
+    fn close(&mut self, ctx: &egui::Context) {
+        if self.video.active() {
+            self.video.close_after = true;
+            self.stop_video(ctx);
+            return;
+        }
         if let Some(presentation) = &self.presentation {
             presentation.hide();
         }
@@ -812,12 +1026,18 @@ impl ScreenText {
         ctx.send_viewport_cmd_to(palette_id(), egui::ViewportCommand::Close);
     }
     fn save(&mut self, ctx: &egui::Context, screen: Rect) {
+        let keep_open = self.live || self.video.transparent();
         let Some(image) = self.output_for_action(ctx, screen) else {
             return;
         };
         if self.settings.autosave {
             match settings::save_screenshot(&image, &self.settings.save_directory) {
-                Ok(_) => self.close(ctx),
+                Ok(path) => {
+                    self.screenshot_saved(path);
+                    if !keep_open {
+                        self.close(ctx);
+                    }
+                }
                 Err(error) => self.error = Some(format!("Не удалось сохранить: {error:#}")),
             }
             return;
@@ -842,10 +1062,22 @@ impl ScreenText {
             .save_file();
         drop(suspended);
         if let Some(path) = path {
-            match image.save_with_format(path.with_extension("png"), image::ImageFormat::Png) {
-                Ok(()) => self.close(ctx),
+            let path = path.with_extension("png");
+            match image.save_with_format(&path, image::ImageFormat::Png) {
+                Ok(()) => {
+                    self.screenshot_saved(path);
+                    if !keep_open {
+                        self.close(ctx);
+                    }
+                }
                 Err(error) => self.error = Some(format!("Не удалось сохранить: {error}")),
             }
+        }
+    }
+    fn screenshot_saved(&mut self, path: std::path::PathBuf) {
+        self.last_saved_screenshot = Some(path.clone());
+        if self.window.0 != 0 {
+            crate::native::notify(crate::copy_notification::Notice::Saved { path, video: false });
         }
     }
     fn recognize(&mut self, ctx: &egui::Context, screen: Rect) {
@@ -892,6 +1124,8 @@ impl ScreenText {
         });
     }
     fn undo(&mut self, redo: bool) {
+        self.drag = None;
+        self.selected_step = None;
         if redo {
             self.document.redo();
         } else {
@@ -903,10 +1137,44 @@ impl ScreenText {
         self.show_text_settings &= self.selected_note.is_some();
         self.focus_editor = false;
     }
+    fn clear_annotations(&mut self, ctx: &egui::Context) {
+        // Empty text fields are drafts and must not create an undo entry or
+        // discard an existing redo branch when the canvas has no annotations.
+        if !self.document.marks.is_empty()
+            || !self.document.steps.is_empty()
+            || self.document.notes.iter().any(|note| !note.is_empty())
+        {
+            self.checkpoint();
+        }
+        self.document.marks.clear();
+        self.document.notes.clear();
+        self.document.steps.clear();
+        self.marks.clear();
+        self.notes.clear();
+        self.steps.clear();
+        self.selected_note = None;
+        self.selected_step = None;
+        self.drag = None;
+        self.text_frame_drag = None;
+        self.show_text_settings = false;
+        self.focus_editor = false;
+        self.text_input_rect = None;
+        self.color_editor = None;
+        ctx.memory_mut(|memory| {
+            if let Some(focused) = memory.focused() {
+                memory.surrender_focus(focused);
+            }
+        });
+        ctx.request_repaint();
+    }
+
     fn select_tool(&mut self, tool: Tool) {
         self.color_editor = None;
         self.close_ocr();
         self.tool = tool;
+        if tool != Tool::Move {
+            self.selected_step = None;
+        }
         self.show_text_settings = tool == Tool::Text;
         if tool != Tool::Text {
             self.selected_note = None;
@@ -946,7 +1214,10 @@ impl ScreenText {
             self.error = Some(format!("{error:#}"));
             return;
         } else if self.settings.notify_copy {
-            self.copy_notification = Some(true);
+            self.copy_notification = Some(crate::copy_notification::Notice::Copied {
+                text: true,
+                saved: None,
+            });
         }
         self.finish_next_frame = true;
         ctx.request_repaint();
@@ -1005,7 +1276,7 @@ impl ScreenText {
             let enabled = self.translation.input.is_some() && !self.translation.busy;
             let response = ui
                 .add_enabled(enabled, egui::Button::new("Перевести"))
-                .on_hover_text(if self.ocr_edit {
+                .hint(if self.ocr_edit {
                     "Отправить исправленный текст в Google Translate"
                 } else if self.ocr_selection.range().is_some() {
                     "Отправить выделенный текст в Google Translate"
@@ -1089,6 +1360,7 @@ impl ScreenText {
         self.document.checkpoint(self.document.snapshot());
     }
     fn add_note(&mut self, point: [f32; 2]) {
+        self.selected_step = None;
         let mut note = self.template.clone();
         note.x = point[0];
         note.y = point[1];
@@ -1148,6 +1420,40 @@ impl ScreenText {
     }
 
     fn sync_previews(&mut self, ctx: &egui::Context) {
+        self.steps.truncate(self.document.steps.len());
+        for (index, step) in self.document.steps.iter().enumerate() {
+            let mut style = step.clone();
+            style.center = [0.0; 2];
+            let number = index + 1;
+            if self
+                .steps
+                .get(index)
+                .is_some_and(|preview| preview.step == style && preview.number == number)
+            {
+                continue;
+            }
+            let image = style.rasterize(number, &self.fonts);
+            let size = Vec2::new(image.width() as f32, image.height() as f32);
+            if let Some(preview) = self.steps.get_mut(index) {
+                preview
+                    .texture
+                    .set(color_image(&image), TextureOptions::LINEAR);
+                preview.step = style;
+                preview.number = number;
+                preview.size = size;
+            } else {
+                self.steps.push(StepPreview {
+                    step: style,
+                    number,
+                    size,
+                    texture: ctx.load_texture(
+                        format!("step-{index}"),
+                        color_image(&image),
+                        TextureOptions::LINEAR,
+                    ),
+                });
+            }
+        }
         let inline = self.inline_note();
         self.notes.truncate(self.document.notes.len());
         for (index, note) in self.document.notes.iter().enumerate() {
@@ -1291,13 +1597,46 @@ impl ScreenText {
             })
     }
 
+    fn step_at(&self, point: Pos2, screen: Rect) -> Option<usize> {
+        let point = self.image_point(point, screen);
+        self.document.steps.iter().rposition(|step| {
+            (step.center[0] - point[0]).hypot(step.center[1] - point[1]) <= step.diameter * 0.5
+        })
+    }
+
+    fn select_step(&mut self, index: usize) {
+        self.selected_step = Some(index);
+        self.selected_note = None;
+        self.show_text_settings = false;
+        self.focus_editor = false;
+    }
+
+    fn add_step(&mut self, point: Pos2, screen: Rect) {
+        self.checkpoint();
+        self.document.steps.push(Step {
+            center: self.image_point(point, screen),
+            diameter: self.step_diameter,
+            color: self.ink,
+        });
+        self.select_step(self.document.steps.len() - 1);
+    }
+
     fn begin_drag(&mut self, point: Pos2, screen: Rect) {
         if self.tool == Tool::Pointer {
             return;
         }
         if let Some(selection) = self.selection {
             if self.tool == Tool::Move
+                && let Some(index) = self.step_at(point, screen)
+            {
+                self.checkpoint();
+                self.select_step(index);
+                self.drag = Some(Drag::Step(index, point, self.document.steps[index].center));
+                return;
+            }
+            if self.tool == Tool::Move
                 && !self.live
+                && !self.video.active()
                 && let Some(handle) = layout::resize_handle_at(selection, point)
             {
                 self.drag = Some(Drag::Resize(handle, point, selection));
@@ -1307,6 +1646,7 @@ impl ScreenText {
                 && let Some(index) = self.note_at(point, screen)
             {
                 self.checkpoint();
+                self.selected_step = None;
                 self.selected_note = Some(index);
                 let note = &self.document.notes[index];
                 self.ink = note.color;
@@ -1318,6 +1658,7 @@ impl ScreenText {
             if self.tool != Tool::Move || selection.contains(point) {
                 match self.tool {
                     Tool::Move => {
+                        self.selected_step = None;
                         self.selected_note = None;
                         self.show_text_settings = false;
                         if !self.live {
@@ -1325,10 +1666,17 @@ impl ScreenText {
                         }
                     }
                     Tool::Text => {
+                        self.selected_step = None;
                         self.selected_note = None;
                         self.show_text_settings = false;
                         self.focus_editor = false;
                         self.drag = Some(Drag::TextBox(point, Rect::from_two_pos(point, point)));
+                    }
+                    Tool::Step => {
+                        self.add_step(point, screen);
+                        let index = self.document.steps.len() - 1;
+                        self.drag =
+                            Some(Drag::Step(index, point, self.document.steps[index].center));
                     }
                     tool => {
                         self.checkpoint();
@@ -1361,18 +1709,19 @@ impl ScreenText {
             }
         }
         // Detach has no crop to create, move or resize.
-        if self.live {
+        if self.live || self.video.active() {
             return;
         }
         let origin = self.selection;
         self.selection = Some(Rect::from_two_pos(point, point));
+        self.selected_step = None;
         self.selected_note = None;
         self.show_text_settings = false;
         self.show_ocr = false;
         self.drag = Some(Drag::Select(point, origin));
     }
 
-    fn update_drag(&mut self, point: Pos2, screen: Rect) {
+    fn update_drag(&mut self, point: Pos2, screen: Rect, shift: bool) {
         let scale = self.scale(screen);
         let image_point = self.image_point(point, screen);
         match &self.drag {
@@ -1394,11 +1743,30 @@ impl ScreenText {
             Some(Drag::Region(start, origin)) => {
                 let delta = point - *start;
                 let min = origin.min + delta;
-                let min = Pos2::new(
-                    min.x.clamp(screen.left(), screen.right() - origin.width()),
-                    min.y.clamp(screen.top(), screen.bottom() - origin.height()),
-                );
-                self.selection = Some(Rect::from_min_size(min, origin.size()));
+                let (min, size) =
+                    if let Some(region) = self.video.region.filter(|_| self.video.editing()) {
+                        // Keep the encoder's exact physical size at fractional DPI,
+                        // including when dragging against a desktop edge.
+                        let x = ((min.x - screen.left()) / scale)
+                            .round()
+                            .clamp(0.0, (self.document.base.width() - region.width) as f32);
+                        let y = ((min.y - screen.top()) / scale)
+                            .round()
+                            .clamp(0.0, (self.document.base.height() - region.height) as f32);
+                        (
+                            screen.min + Vec2::new(x, y) * scale,
+                            Vec2::new(region.width as f32, region.height as f32) * scale,
+                        )
+                    } else {
+                        (
+                            Pos2::new(
+                                min.x.clamp(screen.left(), screen.right() - origin.width()),
+                                min.y.clamp(screen.top(), screen.bottom() - origin.height()),
+                            ),
+                            origin.size(),
+                        )
+                    };
+                self.selection = Some(Rect::from_min_size(min, size));
             }
             Some(Drag::Note(index, start, origin)) => {
                 let delta = (point - *start) / scale;
@@ -1406,8 +1774,14 @@ impl ScreenText {
                 note.x = origin[0] + delta.x;
                 note.y = origin[1] + delta.y;
             }
+            Some(Drag::Step(index, start, origin)) => {
+                let delta = (point - *start) / scale;
+                self.document.steps[*index].center = [origin[0] + delta.x, origin[1] + delta.y];
+            }
             Some(Drag::Drawing(index)) => {
                 let mark = &mut self.document.marks[*index];
+                let image_point =
+                    constrained_endpoint(mark.kind, mark.points[0], image_point, shift);
                 if matches!(mark.kind, MarkKind::Pen | MarkKind::Highlighter) {
                     let last = mark.points.last().unwrap();
                     if (last[0] - image_point[0]).hypot(last[1] - image_point[1]) > 0.6 {
@@ -1424,8 +1798,8 @@ impl ScreenText {
     }
 
     fn canvas_input(&mut self, ctx: &egui::Context, response: &egui::Response, screen: Rect) {
-        let released_at = response
-            .drag_stopped()
+        // The pointer can move again after release within the same input frame.
+        let released_at = (response.drag_stopped() || response.clicked())
             .then(|| primary_release_position(ctx))
             .flatten();
         if let Some(point) = released_at.or_else(|| response.interact_pointer_pos()) {
@@ -1436,12 +1810,17 @@ impl ScreenText {
                 self.begin_drag(start, screen);
             }
             if response.dragged() || response.drag_stopped() {
-                self.update_drag(point, screen);
+                self.update_drag(point, screen, ctx.input(|input| input.modifiers.shift));
             }
             if response.clicked() && self.selection.is_some() {
-                if matches!(self.tool, Tool::Move | Tool::Text)
+                if self.tool == Tool::Move
+                    && let Some(index) = self.step_at(point, screen)
+                {
+                    self.select_step(index);
+                } else if matches!(self.tool, Tool::Move | Tool::Text)
                     && let Some(index) = self.note_at(point, screen)
                 {
+                    self.selected_step = None;
                     self.selected_note = Some(index);
                     self.ink = self.document.notes[index].color;
                     if self.tool == Tool::Text || response.double_clicked() {
@@ -1454,7 +1833,10 @@ impl ScreenText {
                     ctx.request_repaint();
                 } else if self.tool == Tool::Text {
                     self.add_note(self.image_point(point, screen));
+                } else if self.tool == Tool::Step {
+                    self.add_step(point, screen);
                 } else {
+                    self.selected_step = None;
                     self.selected_note = None;
                     self.show_text_settings = false;
                 }
@@ -1482,11 +1864,15 @@ impl ScreenText {
                 && self.settings.autosave
                 && self.settings.autosave_when == AutosaveWhen::Selection
                 && let Some(image) = self.output(screen)
-                && let Err(error) = settings::save_screenshot(&image, &self.settings.save_directory)
             {
-                self.error = Some(format!(
-                    "Не удалось автоматически сохранить снимок: {error:#}"
-                ));
+                match settings::save_screenshot(&image, &self.settings.save_directory) {
+                    Ok(path) => self.screenshot_saved(path),
+                    Err(error) => {
+                        self.error = Some(format!(
+                            "Не удалось автоматически сохранить снимок: {error:#}"
+                        ))
+                    }
+                }
             }
         }
     }
@@ -1506,14 +1892,17 @@ impl ScreenText {
                     Sense::click_and_drag()
                 };
                 let (rect, response) = ui.allocate_exact_size(screen.size(), sense);
-                if !self.show_ocr && !(self.live && self.tool == Tool::Pointer) {
+                if (!self.video.active() || self.video.editing())
+                    && !self.show_ocr
+                    && !((self.live || self.video.transparent()) && self.tool == Tool::Pointer)
+                {
                     self.canvas_input(ctx, &response, screen);
                 }
                 let crop_interaction = self.show_ocr && self.ocr_crop_input(ctx, &response, screen);
                 // Render the state produced by this input, rather than last frame's state.
                 self.sync_previews(ctx);
                 let painter = ui.painter_at(rect);
-                if !self.live {
+                if !self.live && !self.video.transparent() {
                     painter.image(
                         self.background.id(),
                         rect,
@@ -1523,9 +1912,6 @@ impl ScreenText {
                 }
                 if self.live {
                     self.paint_annotations(&painter, screen);
-                    if self.tool == Tool::Pointer {
-                        return;
-                    }
                 } else if let Some(selection) = self.selection {
                     let shade = Color32::from_black_alpha(150);
                     for dim in [
@@ -1546,45 +1932,17 @@ impl ScreenText {
                         painter.rect_filled(dim, 0.0, shade);
                     }
                     self.paint_annotations(&painter, screen);
-                    let corners = [
-                        selection.left_top(),
-                        selection.right_top(),
-                        selection.right_bottom(),
-                        selection.left_bottom(),
-                        selection.left_top(),
-                    ];
-                    painter.add(egui::Shape::dashed_line(
-                        &corners,
-                        Stroke::new(1.0_f32, Color32::WHITE),
-                        3.0,
-                        3.0,
-                    ));
-                    for handle in layout::handles(selection) {
-                        let bounds = Rect::from_center_size(handle, Vec2::splat(5.0));
-                        painter.rect_filled(bounds, 0.0, Color32::from_rgb(45, 48, 53));
-                        painter.rect_stroke(
-                            bounds,
-                            0.0,
-                            Stroke::new(1.0_f32, Color32::WHITE),
-                            egui::StrokeKind::Inside,
-                        );
-                    }
-                    if let Some((_, _, width, height)) = self.crop_bounds(screen) {
-                        let text = format!("{width}×{height}");
-                        let galley = painter.layout_no_wrap(
-                            text,
-                            FontId::proportional(11.0),
-                            Color32::WHITE,
-                        );
-                        let size = galley.size() + Vec2::new(10.0, 5.0);
-                        let position = layout::size_label_position(selection, size, screen);
-                        let label = Rect::from_min_size(position, size);
-                        painter.rect_filled(label, 3.0, Color32::from_black_alpha(220));
-                        painter.galley(position + Vec2::new(5.0, 2.0), galley, Color32::WHITE);
-                    }
                 } else {
                     painter.rect_filled(rect, 0.0, Color32::from_black_alpha(150));
                     self.paint_annotations(&painter, screen);
+                }
+                if !self.live
+                    && let Some(selection) = self.selection
+                {
+                    self.paint_capture_frame(&painter, selection);
+                }
+                if (self.live || self.video.transparent()) && self.tool == Tool::Pointer {
+                    return;
                 }
                 if self.show_ocr {
                     self.ocr_canvas(ctx, &response, &painter, screen, crop_interaction);
@@ -1658,19 +2016,25 @@ impl ScreenText {
                         point - *start,
                         screen,
                     ));
+                } else if matches!(self.drag, Some(Drag::Step(..))) {
+                    ctx.set_cursor_icon(egui::CursorIcon::Move);
                 } else if response.hovered()
                     && let Some(point) = response.hover_pos()
                 {
                     let handle = self
                         .selection
-                        .filter(|_| self.tool == Tool::Move && !self.live)
+                        .filter(|_| self.tool == Tool::Move && !self.live && !self.video.active())
                         .and_then(|selection| layout::resize_handle_at(selection, point));
                     let over_content = (!self.live
                         && self
                             .selection
                             .is_some_and(|selection| selection.contains(point)))
-                        || self.note_at(point, screen).is_some();
-                    let cursor = if let Some(handle) = handle {
+                        || self.note_at(point, screen).is_some()
+                        || self.step_at(point, screen).is_some();
+                    let cursor = if self.tool == Tool::Move && self.step_at(point, screen).is_some()
+                    {
+                        egui::CursorIcon::Move
+                    } else if let Some(handle) = handle {
                         layout::resize_cursor(handle)
                     } else if self.tool == Tool::Text && self.selection.is_some() {
                         egui::CursorIcon::Text
@@ -1687,7 +2051,8 @@ impl ScreenText {
     }
 
     fn brush_radius(&self, screen: Rect) -> Option<f32> {
-        if self.selection.is_none()
+        if (self.video.active() && !self.video.editing())
+            || self.selection.is_none()
             || self.show_ocr
             || self.error.is_some()
             || !matches!(self.tool, Tool::Pen | Tool::Highlighter)
@@ -1828,7 +2193,7 @@ impl ScreenText {
             _ => return false,
         };
         if let Some(point) = point {
-            self.update_drag(point, screen);
+            self.update_drag(point, screen, ctx.input(|input| input.modifiers.shift));
         }
         if released || response.drag_stopped() {
             self.drag = None;
@@ -2050,13 +2415,42 @@ impl ScreenText {
                 );
             }
         }
+        self.paint_steps(painter, screen);
+    }
+
+    fn paint_steps(&self, painter: &egui::Painter, screen: Rect) {
+        let scale = self.scale(screen);
+        for (index, (step, preview)) in self.document.steps.iter().zip(&self.steps).enumerate() {
+            let origin = step.origin([preview.size.x as u32, preview.size.y as u32]);
+            let bounds = Rect::from_min_size(
+                screen.min + Vec2::from(origin) * scale,
+                preview.size * scale,
+            );
+            painter.image(
+                preview.texture.id(),
+                bounds,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            if self.selected_step == Some(index) {
+                painter.circle_stroke(
+                    bounds.center(),
+                    step.diameter * scale * 0.5 + 2.0,
+                    Stroke::new(1.0_f32, Color32::from_rgb(80, 145, 240)),
+                );
+            }
+        }
     }
 
     fn tools_ui(&mut self, ui: &mut egui::Ui) {
         ui.spacing_mut().item_spacing = Vec2::splat(1.0);
-        let pointer = self.live.then(|| {
-            let (_, button) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
-            let button = button.on_hover_text("Управление окнами: обычный курсор");
+        let pointer = (self.live || self.video.mode || self.video.active()).then(|| {
+            let button = ui
+                .add_enabled_ui(self.live || self.video.mode || self.video.editing(), |ui| {
+                    ui.allocate_exact_size(Vec2::splat(22.0), Sense::click()).1
+                })
+                .inner;
+            let button = button.hint("Управление окнами: обычный курсор");
             if button.clicked() {
                 self.select_tool(Tool::Pointer);
             }
@@ -2089,15 +2483,17 @@ impl ScreenText {
                 Action::Highlighter,
             ),
             (Tool::Text, Icon::Text, "Текст", Action::Text),
+            (Tool::Step, Icon::Step, "Нумерация шагов", Action::Step),
         ]
         .map(|(tool, icon, help, action)| {
             let (_, button) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
-            let button = button.on_hover_text(self.action_help(help, action));
+            let button = button.hint(self.action_help(help, action));
             #[cfg(test)]
             match tool {
                 Tool::Text => self.text_button = Some(button.rect),
                 Tool::Move => self.move_button = Some(button.rect),
                 Tool::Pen => self.pen_button = Some(button.rect),
+                Tool::Step => self.step_button = Some(button.rect),
                 _ => {}
             }
             if button.clicked() {
@@ -2105,7 +2501,7 @@ impl ScreenText {
             }
             (tool, icon, button)
         });
-        let ink = color_swatch(ui, self.ink, "Цвет штриха и текста");
+        let ink = color_swatch(ui, self.ink, "Цвет штриха, текста и кружков");
         #[cfg(test)]
         {
             self.ink_button = Some(ink.rect);
@@ -2117,18 +2513,25 @@ impl ScreenText {
                 Some(ColorTarget::Ink)
             };
         }
+        let step_tool = self.tool == Tool::Step;
         ui.add_sized(
             [22.0, 22.0],
-            egui::DragValue::new(if self.tool == Tool::Highlighter {
+            egui::DragValue::new(if step_tool {
+                &mut self.step_diameter
+            } else if self.tool == Tool::Highlighter {
                 &mut self.highlighter_width
             } else {
                 &mut self.width
             })
-            .range(1.0..=80.0)
+            .range(if step_tool { 16.0..=120.0 } else { 1.0..=80.0 })
             .speed(0.2)
             .max_decimals(0),
         )
-        .on_hover_text("Толщина штриха");
+        .hint(if step_tool {
+            "Диаметр кружка"
+        } else {
+            "Толщина штриха"
+        });
         // Process all tool clicks before painting their selected states.
         for (tool, icon, button) in buttons {
             paint_icon_button(
@@ -2145,69 +2548,14 @@ impl ScreenText {
                 ui.painter(),
                 button.rect,
                 button.hovered(),
-                ui.is_enabled(),
+                button.enabled(),
                 Icon::Pointer,
                 self.tool == Tool::Pointer,
             );
         }
     }
 
-    fn actions_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, screen: Rect) {
-        let detach = icon_button(
-            ui,
-            if self.live {
-                Icon::Attach
-            } else {
-                Icon::Detach
-            },
-            self.live,
-            if self.live {
-                "Attach: заморозить экран и вернуться к выделенной области"
-            } else {
-                "Detach: рисовать на живом экране"
-            },
-        );
-        #[cfg(test)]
-        {
-            self.detach_button = Some(detach.rect);
-        }
-        if detach.clicked() {
-            self.toggle_detach(ctx, screen);
-        }
-        if icon_button(
-            ui,
-            Icon::Ocr,
-            self.show_ocr,
-            &self.action_help("Распознать текст и QR-коды", Action::Recognize),
-        )
-        .clicked()
-        {
-            if self.show_ocr {
-                self.close_ocr();
-            } else {
-                self.recognize(ctx, screen);
-            }
-        }
-        if icon_button(
-            ui,
-            Icon::Copy,
-            false,
-            &self.action_help("Копировать снимок", Action::Copy),
-        )
-        .clicked()
-        {
-            self.copy(ctx, screen);
-        }
-        if icon_button(
-            ui,
-            Icon::Save,
-            false,
-            &self.action_help("Сохранить PNG", Action::Save),
-        )
-        .clicked()
-        {
-            self.save(ctx, screen);
-        }
+    fn history_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let undo = ui
             .add_enabled_ui(!self.document.undo.is_empty(), |ui| {
                 icon_button(
@@ -2242,9 +2590,108 @@ impl ScreenText {
         if redo.clicked() {
             self.undo(true);
         }
-        if icon_button(ui, Icon::Close, false, "Закрыть захват").clicked() {
-            self.close(ctx);
+        let has_annotations = !self.document.marks.is_empty()
+            || !self.document.notes.is_empty()
+            || !self.document.steps.is_empty();
+        let clear = ui
+            .add_enabled_ui(has_annotations, |ui| {
+                icon_button(
+                    ui,
+                    Icon::Clear,
+                    false,
+                    &format!(
+                        "Очистить все пометки (отмена: {})",
+                        self.settings.binding(Action::Undo).label(),
+                    ),
+                )
+            })
+            .inner;
+        #[cfg(test)]
+        {
+            self.clear_button = Some((clear.rect, clear.enabled()));
         }
+        if clear.clicked() {
+            self.clear_annotations(ctx);
+        }
+    }
+
+    fn actions_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, screen: Rect) {
+        ui.add_enabled_ui(!self.video.active(), |ui| {
+            let detach = icon_button(
+                ui,
+                if self.live {
+                    Icon::Attach
+                } else {
+                    Icon::Detach
+                },
+                self.live,
+                if self.live {
+                    "Attach: заморозить экран и вернуться к выделенной области"
+                } else {
+                    "Detach: рисовать на живом экране"
+                },
+            );
+            #[cfg(test)]
+            {
+                self.detach_button = Some(detach.rect);
+            }
+            if detach.clicked() {
+                self.toggle_detach(ctx, screen);
+            }
+            if icon_button(
+                ui,
+                Icon::Ocr,
+                self.show_ocr,
+                &self.action_help("Распознать текст и QR-коды", Action::Recognize),
+            )
+            .clicked()
+            {
+                if self.show_ocr {
+                    self.close_ocr();
+                } else {
+                    self.recognize(ctx, screen);
+                }
+            }
+            let video = icon_button(
+                ui,
+                Icon::Video,
+                self.video.mode,
+                "Запись видео выделенной области",
+            );
+            self.video.button = Some(video.rect);
+            if video.clicked() {
+                self.toggle_video(ctx);
+            }
+        });
+        self.image_search_button(ui, ctx, screen);
+        if icon_button(
+            ui,
+            Icon::Copy,
+            false,
+            &self.action_help("Копировать снимок", Action::Copy),
+        )
+        .clicked()
+        {
+            self.copy(ctx, screen);
+        }
+        if icon_button(
+            ui,
+            Icon::Save,
+            false,
+            &self.action_help("Сохранить PNG", Action::Save),
+        )
+        .clicked()
+        {
+            self.save(ctx, screen);
+        }
+        ui.add_enabled_ui(!self.video.active() || self.video.editing(), |ui| {
+            self.history_ui(ui, ctx);
+        });
+        ui.add_enabled_ui(!self.video.active(), |ui| {
+            if icon_button(ui, Icon::Close, false, "Закрыть захват").clicked() {
+                self.close(ctx);
+            }
+        });
     }
 
     fn toolbars(&mut self, ctx: &egui::Context, screen: Rect) {
@@ -2271,18 +2718,7 @@ impl ScreenText {
                 })
                 .flatten()
         });
-        let scale = self.scale(screen);
-        let monitors: Vec<_> = self
-            .monitor_rects
-            .iter()
-            .map(|&[left, top, right, bottom]| {
-                Rect::from_min_max(
-                    screen.min + (Vec2::new(left as f32, top as f32) - self.capture_origin) * scale,
-                    screen.min
-                        + (Vec2::new(right as f32, bottom as f32) - self.capture_origin) * scale,
-                )
-            })
-            .collect();
+        let monitors = self.local_monitors(screen);
         let preferred_screen = layout::palette_screen(selection, screen, &monitors, preferred);
         let size = Vec2::new(
             288.0_f32.min(preferred_screen.width() - 8.0),
@@ -2365,21 +2801,15 @@ impl ScreenText {
         });
     }
 
-    fn palette_ui(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &egui::Context,
-        screen: Rect,
-        available_height: f32,
-        embedded: bool,
-    ) {
-        ui.spacing_mut().item_spacing = Vec2::splat(2.0);
+    fn tool_row(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, embedded: bool) {
         ui.horizontal_wrapped(|ui| {
-            self.tools_ui(ui);
+            ui.add_enabled_ui(!self.video.active() || self.video.editing(), |ui| {
+                self.tools_ui(ui);
+            });
             let (rect, grip) = ui.allocate_exact_size(Vec2::new(20.0, 22.0), Sense::drag());
             let grip = grip
                 .on_hover_cursor(egui::CursorIcon::Grab)
-                .on_hover_text("Перетащить панель");
+                .hint("Перетащить панель");
             for x in [-3.0, 3.0] {
                 for y in [-5.0, 0.0, 5.0] {
                     ui.painter()
@@ -2390,27 +2820,61 @@ impl ScreenText {
             {
                 self.palette_grip = Some(rect);
             }
-            if grip.dragged() && embedded {
-                self.palette_position = self.palette_rect.map(|rect| rect.min + grip.drag_delta());
-                self.last_manual_palette_position = self.palette_position;
-                ctx.request_repaint();
-            }
-            if grip.drag_started() && !embedded {
-                self.palette_position = self.palette_rect.map(|rect| rect.min);
-                self.palette_dragging = true;
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
-            }
+            self.drag_palette(&grip, ctx, embedded);
         });
+    }
+
+    fn drag_palette(&mut self, response: &egui::Response, ctx: &egui::Context, embedded: bool) {
+        if embedded {
+            if response.drag_started() {
+                self.palette_drag_origin = self
+                    .palette_rect
+                    .zip(ctx.input(|input| input.pointer.press_origin()))
+                    .map(|(rect, pointer)| (rect.min, pointer));
+            }
+            if response.dragged() || response.drag_stopped() {
+                let point = if response.drag_stopped() {
+                    primary_release_position(ctx)
+                } else {
+                    response.interact_pointer_pos()
+                };
+                if let (Some((origin, start)), Some(point)) = (self.palette_drag_origin, point) {
+                    self.palette_position = Some(origin + (point - start));
+                    self.last_manual_palette_position = self.palette_position;
+                    ctx.request_repaint();
+                }
+            }
+            if response.drag_stopped() {
+                self.palette_drag_origin = None;
+            }
+        }
+        if response.drag_started() && !embedded {
+            self.palette_position = self.palette_rect.map(|rect| rect.min);
+            self.palette_dragging = true;
+            response
+                .ctx
+                .send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+    }
+
+    fn palette_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        screen: Rect,
+        available_height: f32,
+        embedded: bool,
+    ) {
+        // Register the background first, so every later button, field, slider
+        // and scroll area keeps priority over this shared empty-space drag.
+        let bounds = Rect::from_min_size(ui.min_rect().min - Vec2::splat(4.0), self.palette_size);
+        let background = ui.interact(bounds, ui.id().with("palette-background"), Sense::drag());
+        ui.spacing_mut().item_spacing = Vec2::splat(2.0);
+        let video_visible = self.video.mode || self.video.active();
+        let context_height = available_height - if video_visible { 70.0 } else { 0.0 };
+        self.tool_row(ui, ctx, embedded);
         ui.horizontal_wrapped(|ui| {
             self.actions_ui(ui, ctx, screen);
-            if self.live {
-                ui.separator();
-                ui.small(match self.tool {
-                    Tool::Pointer => "Управление окнами",
-                    Tool::Move => "Перемещение",
-                    _ => "Рисование",
-                });
-            }
         });
         if self.show_text_settings {
             ui.separator();
@@ -2418,12 +2882,37 @@ impl ScreenText {
         }
         if self.color_editor.is_some() {
             ui.separator();
-            self.color_editor_ui(ui, available_height);
+            self.color_editor_ui(ui, context_height);
         }
         if self.show_ocr {
             ui.separator();
-            let height = (available_height - ui.min_rect().height() - 28.0).clamp(22.0, 220.0);
+            let height = (context_height - ui.min_rect().height() - 28.0).clamp(22.0, 220.0);
             self.ocr_ui(ui, ctx, screen, height);
+        }
+        if video_visible {
+            ui.separator();
+            self.video_controls(ui, ctx, screen);
+        }
+        // Click-only controls can be hovered together with the drag background.
+        // Include disabled controls here: their original sense is still interactive.
+        let under_pointer: Vec<_> = ui
+            .ctx()
+            .interaction_snapshot(|input| input.contains_pointer.iter().copied().collect());
+        let over_control = under_pointer
+            .into_iter()
+            .filter(|id| *id != background.id)
+            .any(|id| {
+                ui.ctx().read_response(id).is_some_and(|response| {
+                    response.layer_id == background.layer_id
+                        && response.sense.interactive()
+                        && !response.rect.contains_rect(ui.min_rect())
+                })
+            });
+        let dragging =
+            background.dragged() && (self.palette_drag_origin.is_some() || self.palette_dragging);
+        if !over_control || dragging {
+            self.drag_palette(&background, ctx, embedded);
+            background.on_hover_cursor(egui::CursorIcon::Grab);
         }
     }
 
@@ -2443,31 +2932,35 @@ impl ScreenText {
         } else {
             note.background.unwrap_or([255, 255, 255, 0])
         };
-        let mut color = egui::ecolor::Hsva::from_srgba_unmultiplied(original);
         ui.horizontal(|ui| {
             ui.label(if target == ColorTarget::Ink {
                 "Цвет"
             } else {
                 "Фон текста"
             });
-            if icon_button(ui, Icon::Close, false, "Закрыть выбор цвета").clicked()
-            {
-                self.color_editor = None;
-            }
-        });
-        let height = (available_height - ui.min_rect().height() - 20.0).clamp(60.0, 350.0);
-        egui::ScrollArea::vertical()
-            .id_salt("color-editor")
-            .max_height(height)
-            .show(ui, |ui| {
-                ui.spacing_mut().slider_width = ui.available_width().min(240.0);
-                egui::color_picker::color_picker_hsva_2d(
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icon_button(ui, Icon::Close, false, "Закрыть выбор цвета").clicked()
+                {
+                    self.color_editor = None;
+                }
+                egui::color_picker::show_color(
                     ui,
-                    &mut color,
-                    egui::color_picker::Alpha::OnlyBlend,
+                    Color32::from_rgba_unmultiplied(
+                        original[0],
+                        original[1],
+                        original[2],
+                        original[3],
+                    ),
+                    Vec2::new(22.0, 18.0),
                 );
             });
-        let color = color.to_srgba_unmultiplied();
+        });
+        let height = (available_height - ui.min_rect().height() - 20.0).clamp(60.0, 350.0);
+        let color = egui::ScrollArea::vertical()
+            .id_salt("color-editor")
+            .max_height(height)
+            .show(ui, |ui| self.color_picker.ui(ui, target, original, height))
+            .inner;
         if color == original {
             return;
         }
@@ -2763,9 +3256,9 @@ impl ScreenText {
                         .range(8.0..=160.0)
                         .max_decimals(0),
                 )
-                .on_hover_text("Размер шрифта, пиксели");
+                .hint("Размер шрифта, пиксели");
                 ui.toggle_value(&mut note.bold, egui::RichText::new("B").strong())
-                    .on_hover_text("Жирный");
+                    .hint("Жирный");
                 if color_swatch(ui, note.color, "Цвет текста").clicked() {
                     self.color_editor = if self.color_editor == Some(ColorTarget::Ink) {
                         None
@@ -2920,7 +3413,7 @@ impl ScreenText {
                                 self.copy_ocr_selection(ctx);
                             }
                             if let Some(url) = self.qr_codes[selected].web_url() {
-                                let response = ui.button("Открыть").on_hover_text(&url);
+                                let response = ui.button("Открыть").hint(&url);
                                 #[cfg(test)]
                                 {
                                     self.qr_open_button = Some(response.rect);
@@ -2995,7 +3488,7 @@ impl ScreenText {
                                 !self.ocr_busy && !self.ocr_text.is_empty(),
                                 egui::Button::new("Всё"),
                             )
-                            .on_hover_text("Скопировать весь распознанный текст")
+                            .hint("Скопировать весь распознанный текст")
                             .clicked()
                         {
                             let text = self.ocr_text.clone();
@@ -3076,11 +3569,14 @@ impl ScreenText {
 
 impl ScreenText {
     fn keyboard_shortcuts(&mut self, ctx: &egui::Context, screen: Rect) {
+        if self.video.active() && !self.video.editing() {
+            return;
+        }
         let inline_has_focus = self.inline_note().is_some_and(|index| {
             ctx.memory(|memory| memory.has_focus(egui::Id::new(("inline-note-input", index))))
         });
         if (!ctx.wants_keyboard_input() || inline_has_focus)
-            && !(self.live && self.tool == Tool::Pointer)
+            && !((self.live || self.video.transparent()) && self.tool == Tool::Pointer)
         {
             let (undo, redo) = ctx.input_mut(|input| {
                 let redo = self.consume_action(input, Action::Redo)
@@ -3098,7 +3594,9 @@ impl ScreenText {
                 self.undo(false);
             }
         }
-        if !ctx.wants_keyboard_input() && !(self.live && self.tool == Tool::Pointer) {
+        if !ctx.wants_keyboard_input()
+            && !((self.live || self.video.transparent()) && self.tool == Tool::Pointer)
+        {
             if self.show_ocr && self.qr_selected.is_none() {
                 let select_all =
                     ctx.input_mut(|input| self.consume_action(input, Action::SelectAll));
@@ -3122,6 +3620,7 @@ impl ScreenText {
                         (Action::Rectangle, Tool::Rectangle),
                         (Action::Highlighter, Tool::Highlighter),
                         (Action::Text, Tool::Text),
+                        (Action::Step, Tool::Step),
                     ]
                     .iter()
                     .find_map(|(action, tool)| self.consume_action(i, *action).then_some(*tool)),
@@ -3137,13 +3636,17 @@ impl ScreenText {
             if save {
                 self.save(ctx, screen);
             }
-            if recognize {
+            if recognize && !self.video.active() {
                 self.recognize(ctx, screen);
             }
             if let Some(tool) = tool {
                 self.select_tool(tool);
             }
-            if delete && let Some(index) = self.selected_note {
+            if delete && let Some(index) = self.selected_step.take() {
+                self.checkpoint();
+                self.document.steps.remove(index);
+                self.drag = None;
+            } else if delete && let Some(index) = self.selected_note {
                 if !self.document.notes[index].is_empty() {
                     self.checkpoint();
                 }
@@ -3155,10 +3658,17 @@ impl ScreenText {
     }
 
     fn ui(&mut self, ctx: &egui::Context) {
+        hints::begin(ctx);
+        self.poll_video(ctx, ctx.content_rect());
+        self.poll_image_search(ctx);
+        if self.video.active() && ctx.input(|input| input.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.close(ctx);
+        }
         if self.finish_next_frame {
             self.close(ctx);
-            if let Some(text) = self.copy_notification.take() {
-                crate::native::notify_copy(text);
+            if let Some(notice) = self.copy_notification.take() {
+                crate::native::notify(notice);
             }
             return;
         }
@@ -3167,6 +3677,7 @@ impl ScreenText {
         self.text_input_rect = None;
         #[cfg(test)]
         {
+            self.fullscreen_button = None;
             self.text_controls_rect = None;
             self.qr_open_button = None;
             self.translate_button = None;
@@ -3258,7 +3769,7 @@ impl ScreenText {
                 ctx.request_repaint();
                 continue;
             }
-            if self.live && self.tool == Tool::Pointer {
+            if (self.live || self.video.transparent()) && self.tool == Tool::Pointer {
                 break;
             }
             // Before the first crop is committed there is no editor to return to.
@@ -3269,6 +3780,7 @@ impl ScreenText {
                 return;
             }
             if !self.live
+                && !self.video.transparent()
                 && self.tool == Tool::Move
                 && !self.show_ocr
                 && !self.show_text_settings
@@ -3278,7 +3790,7 @@ impl ScreenText {
                 self.close(ctx);
                 return;
             }
-            let tool = if self.live && self.tool == Tool::Move {
+            let tool = if (self.live || self.video.transparent()) && self.tool == Tool::Move {
                 Tool::Pointer
             } else {
                 Tool::Move
@@ -3303,6 +3815,8 @@ impl ScreenText {
         self.canvas(ctx, screen);
         self.discard_empty_notes(ctx);
         self.toolbars(ctx, screen);
+        self.capture_size_bar(ctx, screen);
+        hints::paint(ctx, screen, &self.local_monitors(screen));
         self.discard_empty_notes(ctx);
         // Keep the drag cursor even when the pointer leaves the moving field.
         if self.text_frame_drag.is_some() {
@@ -3322,6 +3836,13 @@ impl ScreenText {
         }
         self.sync_brush_cursor(ctx, screen);
         self.sync_live_input(ctx);
+        if let Some(path) = self.video.reveal_pending.take() {
+            crate::native::reveal_file(&path);
+        }
+        if let Some(scene) = &self.video.scene {
+            scene.update(&self.document);
+        }
+        self.sync_video_region(screen);
         if let Some(presentation) = &self.presentation {
             presentation.paint(ctx);
         }
@@ -3363,7 +3884,7 @@ impl eframe::App for ScreenText {
 mod tests {
     use super::*;
 
-    fn ocr_app() -> (egui::Context, ScreenText) {
+    pub(super) fn ocr_app() -> (egui::Context, ScreenText) {
         let ctx = egui::Context::default();
         let capture = Capture {
             image: RgbaImage::from_pixel(1040, 620, image::Rgba([255; 4])),
@@ -3627,7 +4148,9 @@ mod tests {
         assert!(app.color_editor == Some(ColorTarget::Ink));
         let panel = app.palette_rect.unwrap();
         assert!(
-            panel.height() > 220.0 && ctx.content_rect().contains_rect(panel),
+            panel.height() > 180.0
+                && panel.height() < 280.0
+                && ctx.content_rect().contains_rect(panel),
             "{panel:?}"
         );
         assert!(!egui::Popup::is_any_open(&ctx));
@@ -5123,9 +5646,9 @@ mod tests {
                 *saved.get_pixel(950 * scale, 550 * scale),
                 image::Rgba([244, 37, 48, 255])
             );
-            assert!(!app.live && app.finish_next_frame);
-            assert_eq!(app.selection, crop);
-            assert!(app.selection_before_detach.is_none());
+            assert!(app.live && !app.finish_next_frame);
+            assert_eq!(app.selection, Some(ctx.content_rect()));
+            assert_eq!(app.selection_before_detach, crop);
             std::fs::remove_dir_all(directory).unwrap();
         }
     }
@@ -5490,11 +6013,16 @@ mod tests {
         assert!(app.qr_codes.is_empty() && app.qr_selected.is_none());
     }
 
-    fn frame(app: &mut ScreenText, ctx: &egui::Context, time: &mut f64, events: Vec<egui::Event>) {
+    pub(super) fn frame(
+        app: &mut ScreenText,
+        ctx: &egui::Context,
+        time: &mut f64,
+        events: Vec<egui::Event>,
+    ) {
         let _ = frame_output(app, ctx, time, events);
     }
 
-    fn frame_output(
+    pub(super) fn frame_output(
         app: &mut ScreenText,
         ctx: &egui::Context,
         time: &mut f64,
@@ -5511,7 +6039,7 @@ mod tests {
         ctx.run(input, |ctx| app.ui(ctx))
     }
 
-    fn click(app: &mut ScreenText, ctx: &egui::Context, time: &mut f64, position: Pos2) {
+    pub(super) fn click(app: &mut ScreenText, ctx: &egui::Context, time: &mut f64, position: Pos2) {
         frame(app, ctx, time, vec![egui::Event::PointerMoved(position)]);
         for pressed in [true, false] {
             frame(
@@ -5528,7 +6056,12 @@ mod tests {
         }
     }
 
-    fn drag_path(app: &mut ScreenText, ctx: &egui::Context, time: &mut f64, path: &[Pos2]) {
+    pub(super) fn drag_path(
+        app: &mut ScreenText,
+        ctx: &egui::Context,
+        time: &mut f64,
+        path: &[Pos2],
+    ) {
         let start = path[0];
         let end = *path.last().unwrap();
         frame(app, ctx, time, vec![egui::Event::PointerMoved(start)]);
@@ -5561,6 +6094,403 @@ mod tests {
             ],
         );
         frame(app, ctx, time, Vec::new());
+    }
+
+    #[test]
+    fn shift_constrains_shapes_during_the_gesture_and_uses_the_final_release_position() {
+        for tool in [Tool::Line, Tool::Arrow, Tool::Rectangle] {
+            for delta in [
+                Vec2::new(100.0, 35.0),
+                Vec2::new(-80.0, 60.0),
+                Vec2::new(-30.0, -90.0),
+                Vec2::new(80.0, -70.0),
+            ] {
+                let (ctx, mut app) = ocr_app();
+                app.select_tool(tool);
+                let mut time = 0.0;
+                for _ in 0..4 {
+                    frame(&mut app, &ctx, &mut time, Vec::new());
+                }
+                let start = Pos2::new(500.0, 300.0);
+                let end = start + delta;
+                let mut input = |app: &mut ScreenText, shift: bool, events| {
+                    time += 0.02;
+                    ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(Rect::from_min_size(
+                                Pos2::ZERO,
+                                Vec2::new(1040.0, 620.0),
+                            )),
+                            time: Some(time),
+                            focused: true,
+                            modifiers: egui::Modifiers {
+                                shift,
+                                ..Default::default()
+                            },
+                            events,
+                            ..Default::default()
+                        },
+                        |ctx| app.ui(ctx),
+                    )
+                };
+                let button = |pos, pressed, shift| egui::Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: egui::PointerButton::Primary,
+                    modifiers: egui::Modifiers {
+                        shift,
+                        ..Default::default()
+                    },
+                };
+                let _ = input(
+                    &mut app,
+                    false,
+                    vec![egui::Event::PointerMoved(start), button(start, true, false)],
+                );
+                let _ = input(&mut app, true, vec![egui::Event::PointerMoved(end)]);
+                let check = |mark: &Mark| {
+                    let d = Vec2::new(
+                        mark.points[1][0] - mark.points[0][0],
+                        mark.points[1][1] - mark.points[0][1],
+                    );
+                    if tool == Tool::Rectangle {
+                        assert!((d.x.abs() - d.y.abs()).abs() < 0.001);
+                        assert!(
+                            (d.length() - delta.x.abs().max(delta.y.abs()) * 2.0_f32.sqrt()).abs()
+                                < 0.01
+                        );
+                    } else {
+                        let angle = d.y.atan2(d.x) / std::f32::consts::FRAC_PI_4;
+                        assert!((angle - angle.round()).abs() < 0.0001);
+                        assert!((d.length() - delta.length()).abs() < 0.01);
+                    }
+                };
+                check(&app.document.marks[0]);
+                let _ = input(&mut app, false, Vec::new());
+                assert_eq!(app.document.marks[0].points[1], [end.x, end.y]);
+                let _ = input(
+                    &mut app,
+                    true,
+                    vec![
+                        button(end, false, true),
+                        egui::Event::PointerMoved(end + Vec2::splat(40.0)),
+                    ],
+                );
+                check(&app.document.marks[0]);
+                assert!(app.drag.is_none());
+                let mark = app.document.marks[0].clone();
+                app.undo(false);
+                assert!(app.document.marks.is_empty());
+                app.undo(true);
+                assert!(app.document.marks == vec![mark]);
+            }
+        }
+    }
+
+    #[test]
+    fn palette_drag_cursor_is_limited_to_empty_space_and_the_grip() {
+        for (video, active) in [(false, false), (true, false), (true, true)] {
+            let (ctx, mut app) = ocr_app();
+            app.select_tool(Tool::Move);
+            app.video.mode = video;
+            if active {
+                app.video.phase = video_ui::Phase::Recording;
+            }
+            let mut time = 0.0;
+            for _ in 0..4 {
+                frame(&mut app, &ctx, &mut time, Vec::new());
+            }
+            let mut buttons = vec![
+                app.move_button.unwrap(),
+                app.pen_button.unwrap(),
+                app.text_button.unwrap(),
+                app.step_button.unwrap(),
+                app.undo_button.unwrap().0,
+                app.clear_button.unwrap().0,
+                app.video.button.unwrap(),
+            ];
+            if video {
+                buttons.extend([
+                    app.pointer_button.unwrap(),
+                    app.video.system_audio_button.unwrap(),
+                    app.video.microphone_button.unwrap(),
+                    app.video.start_button.unwrap(),
+                ]);
+            }
+            for bounds in buttons {
+                let point = bounds.center();
+                frame(
+                    &mut app,
+                    &ctx,
+                    &mut time,
+                    vec![egui::Event::PointerMoved(point)],
+                );
+                let output = frame_output(&mut app, &ctx, &mut time, Vec::new());
+                assert_ne!(
+                    output.platform_output.cursor_icon,
+                    egui::CursorIcon::Grab,
+                    "video={video}, active={active}, control={bounds:?}"
+                );
+            }
+            for point in [
+                app.palette_rect.unwrap().min + Vec2::new(280.0, 15.0),
+                app.palette_grip.unwrap().center(),
+            ] {
+                frame(
+                    &mut app,
+                    &ctx,
+                    &mut time,
+                    vec![egui::Event::PointerMoved(point)],
+                );
+                let output = frame_output(&mut app, &ctx, &mut time, Vec::new());
+                assert_eq!(output.platform_output.cursor_icon, egui::CursorIcon::Grab);
+            }
+            app.color_editor = Some(ColorTarget::Ink);
+            for _ in 0..4 {
+                frame(&mut app, &ctx, &mut time, Vec::new());
+            }
+            for (point, expected) in [
+                (
+                    app.color_picker.hex_rect.unwrap().center(),
+                    egui::CursorIcon::Text,
+                ),
+                (
+                    app.color_picker.saturation_rect.unwrap().center(),
+                    egui::CursorIcon::Crosshair,
+                ),
+                (
+                    app.color_picker.hue_rect.unwrap().center(),
+                    egui::CursorIcon::Crosshair,
+                ),
+            ] {
+                frame(
+                    &mut app,
+                    &ctx,
+                    &mut time,
+                    vec![egui::Event::PointerMoved(point)],
+                );
+                let output = frame_output(&mut app, &ctx, &mut time, Vec::new());
+                assert_eq!(output.platform_output.cursor_icon, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn empty_palette_space_drags_the_panel_and_buttons_keep_their_own_actions() {
+        for video in [false, true] {
+            for offset in [
+                Vec2::new(280.0, 15.0),
+                Vec2::new(265.0, 40.0),
+                Vec2::new(2.0, 2.0),
+            ] {
+                let (ctx, mut app) = ocr_app();
+                app.select_tool(Tool::Move);
+                app.video.mode = video;
+                app.palette_position = Some(Pos2::new(50.0, 50.0));
+                app.palette_selection = app.selection;
+                let mut time = 0.0;
+                for _ in 0..4 {
+                    frame(&mut app, &ctx, &mut time, Vec::new());
+                }
+                let before = app.palette_rect.unwrap().min;
+                let start = before + offset;
+                drag_path(
+                    &mut app,
+                    &ctx,
+                    &mut time,
+                    &[
+                        start,
+                        start + Vec2::new(20.0, 10.0),
+                        start + Vec2::new(80.0, 50.0),
+                    ],
+                );
+                for _ in 0..3 {
+                    frame(&mut app, &ctx, &mut time, Vec::new());
+                }
+                let moved = app.palette_rect.unwrap().min;
+                assert!(
+                    moved.distance(before + Vec2::new(80.0, 50.0)) < 0.1,
+                    "video={video}, offset={offset:?}, moved={moved:?}"
+                );
+                assert!(app.tool == Tool::Move);
+                let pen = app.pen_button.unwrap().center();
+                click(&mut app, &ctx, &mut time, pen);
+                assert!(app.tool == Tool::Pen);
+                assert_eq!(app.palette_rect.unwrap().min, moved);
+                let control = app.move_button.unwrap().center();
+                drag_path(
+                    &mut app,
+                    &ctx,
+                    &mut time,
+                    &[
+                        control,
+                        control + Vec2::new(20.0, 10.0),
+                        control + Vec2::new(80.0, 50.0),
+                    ],
+                );
+                for _ in 0..3 {
+                    frame(&mut app, &ctx, &mut time, Vec::new());
+                }
+                assert_eq!(
+                    app.palette_rect.unwrap().min,
+                    moved,
+                    "Dragging a tool button must not drag the palette"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn steps_can_be_created_moved_deleted_and_renumbered_with_undo() {
+        for live in [false, true] {
+            let (ctx, mut app) = ocr_app();
+            app.select_tool(Tool::Move);
+            let mut time = 0.0;
+            frame(&mut app, &ctx, &mut time, Vec::new());
+            if live {
+                app.toggle_detach(&ctx, ctx.content_rect());
+            }
+            for _ in 0..3 {
+                frame(&mut app, &ctx, &mut time, Vec::new());
+            }
+            let crop = app.selection;
+            let button = app.step_button.unwrap().center();
+            click(&mut app, &ctx, &mut time, button);
+            assert!(app.tool == Tool::Step);
+            let positions = [
+                Pos2::new(360.0, 270.0),
+                Pos2::new(470.0, 280.0),
+                Pos2::new(580.0, 290.0),
+            ];
+            for position in positions {
+                click(&mut app, &ctx, &mut time, position);
+            }
+            assert_eq!(app.document.steps.len(), 3);
+            assert_eq!(app.document.undo.len(), 3);
+            assert!(app.steps.iter().map(|p| p.number).eq([1, 2, 3]));
+            let rendered = frame_output(&mut app, &ctx, &mut time, Vec::new());
+            for preview in &app.steps {
+                assert!(
+                    rendered.shapes.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Mesh(mesh) if mesh.texture_id == preview.texture.id())),
+                    "Every circle must be painted on the canvas"
+                );
+            }
+            let original = app.document.steps.clone();
+            let key = |key, modifiers| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            };
+            frame(
+                &mut app,
+                &ctx,
+                &mut time,
+                vec![key(egui::Key::V, egui::Modifiers::NONE)],
+            );
+            let end = Pos2::new(850.0, 155.0);
+            drag_path(
+                &mut app,
+                &ctx,
+                &mut time,
+                &[positions[1], Pos2::new(620.0, 200.0), end],
+            );
+            assert_eq!(app.document.steps[1].center, [end.x, end.y]);
+            assert_eq!(app.selected_step, Some(1));
+            assert_eq!(
+                app.selection, crop,
+                "Moving a circle must not move the crop"
+            );
+            assert_eq!(
+                app.document.undo.len(),
+                4,
+                "A whole drag is one undo operation"
+            );
+            frame(
+                &mut app,
+                &ctx,
+                &mut time,
+                vec![key(egui::Key::Z, egui::Modifiers::CTRL)],
+            );
+            assert_eq!(app.document.steps, original);
+            frame(
+                &mut app,
+                &ctx,
+                &mut time,
+                vec![key(egui::Key::Y, egui::Modifiers::CTRL)],
+            );
+            assert_eq!(app.document.steps[1].center, [end.x, end.y]);
+            click(&mut app, &ctx, &mut time, end);
+            frame(
+                &mut app,
+                &ctx,
+                &mut time,
+                vec![key(egui::Key::Delete, egui::Modifiers::NONE)],
+            );
+            assert_eq!(
+                app.document.steps,
+                vec![original[0].clone(), original[2].clone()]
+            );
+            assert!(app.steps.iter().map(|p| p.number).eq([1, 2]));
+            let renumbered = app.document.flatten(&app.fonts);
+            frame(
+                &mut app,
+                &ctx,
+                &mut time,
+                vec![key(egui::Key::Z, egui::Modifiers::CTRL)],
+            );
+            assert_eq!(app.document.steps.len(), 3);
+            assert!(app.steps.iter().map(|p| p.number).eq([1, 2, 3]));
+            frame(
+                &mut app,
+                &ctx,
+                &mut time,
+                vec![key(egui::Key::Y, egui::Modifiers::CTRL)],
+            );
+            assert_eq!(app.document.flatten(&app.fonts), renumbered);
+            frame(
+                &mut app,
+                &ctx,
+                &mut time,
+                vec![key(egui::Key::N, egui::Modifiers::NONE)],
+            );
+            click(&mut app, &ctx, &mut time, Pos2::new(650.0, 350.0));
+            assert_eq!(app.steps.last().unwrap().number, 3);
+            assert_eq!(app.selection, crop);
+        }
+    }
+
+    #[test]
+    fn steps_use_circular_hit_testing_and_drag_in_image_coordinates() {
+        let (ctx, mut app) = ocr_app();
+        app.select_tool(Tool::Step);
+        let screen = Rect::from_min_size(Pos2::new(20.0, 30.0), Vec2::new(520.0, 310.0));
+        let point = Pos2::new(240.0, 160.0);
+        app.add_step(point, screen);
+        assert_eq!(app.document.steps[0].center, [440.0, 260.0]);
+        assert_eq!(app.step_at(point, screen), Some(0));
+        assert_eq!(app.step_at(point + Vec2::splat(8.0), screen), None);
+        app.add_step(point, screen);
+        assert_eq!(
+            app.step_at(point, screen),
+            Some(1),
+            "The top circle receives the drag"
+        );
+        app.select_tool(Tool::Move);
+        app.begin_drag(point, screen);
+        app.update_drag(point + Vec2::new(30.0, -20.0), screen, false);
+        assert_eq!(app.document.steps[1].center, [500.0, 220.0]);
+        assert_eq!(app.document.steps[0].center, [440.0, 260.0]);
+        app.sync_previews(&ctx);
+        let mut expected = app.document.base.clone();
+        for (index, step) in app.document.steps.iter().enumerate() {
+            let image = step.rasterize(index + 1, &app.fonts);
+            let origin = step.origin([image.width(), image.height()]);
+            crate::document::composite(&mut expected, &image, origin[0] as i64, origin[1] as i64);
+        }
+        assert_eq!(app.document.flatten(&app.fonts), expected);
     }
 
     #[test]
@@ -6924,6 +7854,109 @@ mod tests {
             (app.document.notes[0].x, app.document.notes[0].y),
             (310.0, 170.0)
         );
+    }
+
+    #[test]
+    fn clear_button_removes_all_annotations_and_undo_restores_them_in_both_modes() {
+        for live in [false, true] {
+            let (ctx, mut app) = ocr_app();
+            app.select_tool(Tool::Text);
+            let mut time = 0.0;
+            frame(&mut app, &ctx, &mut time, Vec::new());
+            if live {
+                app.toggle_detach(&ctx, ctx.content_rect());
+                app.select_tool(Tool::Text);
+            }
+            for _ in 0..3 {
+                frame(&mut app, &ctx, &mut time, Vec::new());
+            }
+            assert!(!app.clear_button.unwrap().1);
+            let base = app.document.base.clone();
+            let crop = app.selection;
+            let saved_crop = app.selection_before_detach;
+            app.document.marks.push(Mark {
+                kind: MarkKind::Pen,
+                points: vec![[350.0, 260.0], [410.0, 300.0]],
+                width: 5.0,
+                color: [255, 0, 0, 255],
+            });
+            app.document.steps.push(Step {
+                center: [900.0, 500.0],
+                diameter: 36.0,
+                color: app.ink,
+            });
+            app.add_note([450.0, 250.0]);
+            app.document.notes[0].text = "Заметка".into();
+            for _ in 0..4 {
+                frame(&mut app, &ctx, &mut time, Vec::new());
+            }
+            let before = app.document.snapshot();
+            let annotated = app.document.flatten(&app.fonts);
+            let undo_count = app.document.undo.len();
+            let (clear_rect, enabled) = app.clear_button.unwrap();
+            assert!(enabled);
+            click(&mut app, &ctx, &mut time, clear_rect.center());
+            frame(&mut app, &ctx, &mut time, Vec::new());
+            assert!(
+                app.document.marks.is_empty()
+                    && app.document.notes.is_empty()
+                    && app.document.steps.is_empty()
+            );
+            assert!(app.marks.is_empty() && app.notes.is_empty() && app.steps.is_empty());
+            assert!(app.selected_note.is_none() && app.selected_step.is_none());
+            assert!(app.drag.is_none() && app.text_frame_drag.is_none());
+            assert!(!app.show_text_settings && !app.focus_editor && app.text_input_rect.is_none());
+            assert_eq!(app.document.base, base);
+            assert_eq!(app.document.flatten(&app.fonts), base);
+            assert_eq!(app.selection, crop);
+            assert_eq!(app.selection_before_detach, saved_crop);
+            assert_eq!(app.document.undo.len(), undo_count + 1);
+            assert!(!app.clear_button.unwrap().1);
+            assert!(!app.finish_next_frame);
+            let key = |key| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::CTRL,
+            };
+            frame(&mut app, &ctx, &mut time, vec![key(egui::Key::Z)]);
+            assert!(
+                app.document.marks == before.marks
+                    && app.document.notes == before.notes
+                    && app.document.steps == before.steps
+            );
+            assert_eq!(app.document.flatten(&app.fonts), annotated);
+            assert!(app.clear_button.unwrap().1);
+            frame(&mut app, &ctx, &mut time, vec![key(egui::Key::Y)]);
+            assert_eq!(app.document.flatten(&app.fonts), base);
+            assert!(!app.clear_button.unwrap().1);
+            assert_eq!(app.selection, crop);
+            app.select_tool(Tool::Step);
+            click(&mut app, &ctx, &mut time, Pos2::new(500.0, 300.0));
+            assert_eq!(
+                app.steps[0].number, 1,
+                "New numbering starts at one after clearing"
+            );
+        }
+    }
+
+    #[test]
+    fn clearing_only_an_empty_text_draft_preserves_the_redo_history() {
+        let (ctx, mut app) = ocr_app();
+        app.select_tool(Tool::Step);
+        app.add_step(Pos2::new(400.0, 300.0), ctx.content_rect());
+        app.undo(false);
+        assert_eq!(app.document.redo.len(), 1);
+        app.select_tool(Tool::Text);
+        app.add_note([450.0, 300.0]);
+        let undo_count = app.document.undo.len();
+        app.clear_annotations(&ctx);
+        assert!(app.document.notes.is_empty());
+        assert_eq!(app.document.undo.len(), undo_count);
+        assert_eq!(app.document.redo.len(), 1);
+        app.undo(true);
+        assert_eq!(app.document.steps.len(), 1);
     }
 
     #[test]

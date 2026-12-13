@@ -131,7 +131,7 @@ Invoke-InteractiveScenario $taskInteractiveSession 'Панель: OCR, пере�
     $taskPalette=[DetachProbe]::Find($taskProcess.Id,$true)
     $taskReopened=Check-Bounds $taskPalette
     [DetachProbe]::Screenshot((Join-Path $taskOutput 'reopened-text-controls.png'))
-    [DetachProbe]::PaletteClick($taskPalette,183,15)
+    [DetachProbe]::PaletteClick($taskPalette,206,15)
     Start-Sleep -Milliseconds 350
     $taskColorBounds=Check-Bounds $taskPalette
     if ($taskColorBounds.Bottom-$taskColorBounds.Top -lt 250) { throw 'The inline color picker is clipped by the small palette window' }

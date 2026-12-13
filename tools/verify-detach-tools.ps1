@@ -99,7 +99,7 @@ try {
    Wait-Tools { Is-Passthrough } 'Pointer selected before Attach'
    [DetachProbe]::PaletteClick($palette,15,39)
    Wait-Tools { -not (Is-Passthrough) -and [DetachProbe]::Pixel(60,300).R -lt 180 } 'Attach paints the restored frame and restores editor input'
-   [DetachProbe]::PaletteClick($palette,91,43)
+   [DetachProbe]::PaletteClick($palette,139,43)
    Wait-Tools { $demo.HasExited } 'restored crop saved'
    $files=@(Get-ChildItem -LiteralPath $png -Filter '*.png')
    if($files.Count -ne 1){throw 'Expected one saved screenshot'}

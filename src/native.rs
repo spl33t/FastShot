@@ -73,14 +73,14 @@ pub fn capture_desktop() -> Result<Capture> {
     capture_desktop_with_cursor(false)
 }
 
-struct CapturedCursor {
+pub(crate) struct CapturedCursor {
     icon: HICON,
     position: POINT,
     hotspot: POINT,
 }
 
 impl CapturedCursor {
-    fn current() -> Result<Option<Self>> {
+    pub(crate) fn current() -> Result<Option<Self>> {
         unsafe {
             let mut cursor = CURSORINFO {
                 cbSize: size_of::<CURSORINFO>() as u32,
@@ -110,7 +110,7 @@ impl CapturedCursor {
             }))
         }
     }
-    fn draw(&self, target: HDC, origin: POINT) -> Result<()> {
+    pub(crate) fn draw(&self, target: HDC, origin: POINT) -> Result<()> {
         unsafe {
             DrawIconEx(
                 target,
@@ -227,6 +227,12 @@ pub fn capture_desktop_with_cursor(include_cursor: bool) -> Result<Capture> {
 
 #[derive(Clone, Copy)]
 pub struct NativeWindow(pub isize);
+pub fn reveal_file(path: &std::path::Path) {
+    explorer::reveal_file(path);
+}
+
+mod explorer;
+
 impl HasWindowHandle for NativeWindow {
     fn window_handle(&self) -> std::result::Result<WindowHandle<'_>, HandleError> {
         let hwnd = NonZeroIsize::new(self.0).ok_or(HandleError::Unavailable)?;
@@ -258,6 +264,7 @@ const RESTORE_HOTKEYS: u32 = WM_APP + 9;
 const UPDATES_TIMER: usize = 0xf501;
 const HOTKEY_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const MENU_QUICK_CAPTURE: usize = 5;
+const MENU_VIDEO: usize = 6;
 static HOOK_WINDOW: AtomicIsize = AtomicIsize::new(0);
 static F12_DOWN: AtomicBool = AtomicBool::new(false);
 static HOOK_BINDINGS: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
@@ -446,14 +453,36 @@ fn register_hotkeys(window: HWND, settings: &Settings) -> Result<[HotkeyRegistra
     ])
 }
 
-pub fn notify_copy(text: bool) {
+const NOTICE_DATA: usize = 0x46534e31;
+
+// WM_COPYDATA wire layout. Both processes only borrow the payload for the
+// duration of SendMessageTimeoutW; no cross-process pointers are retained.
+#[repr(C)]
+struct NoticePacket {
+    tag: usize,
+    size: u32,
+    bytes: *mut std::ffi::c_void,
+}
+
+pub fn notify(notice: crate::copy_notification::Notice) {
     if let Some(tray) = tray_window() {
+        let Ok(bytes) = serde_json::to_vec(&notice) else {
+            return;
+        };
+        let data = NoticePacket {
+            tag: NOTICE_DATA,
+            size: bytes.len() as u32,
+            bytes: bytes.as_ptr().cast_mut().cast(),
+        };
         unsafe {
-            let _ = PostMessageW(
-                Some(tray),
-                COPY_NOTIFICATION,
-                WPARAM(text as usize),
-                LPARAM(0),
+            let _ = SendMessageTimeoutW(
+                tray,
+                WM_COPYDATA,
+                WPARAM(0),
+                LPARAM((&data as *const NoticePacket) as isize),
+                SMTO_ABORTIFHUNG,
+                1000,
+                None,
             );
         }
     }
@@ -461,12 +490,13 @@ pub fn notify_copy(text: bool) {
 
 pub fn quick_capture(settings: &Settings) -> Result<()> {
     let capture = capture_desktop_with_cursor(settings.include_cursor)?;
-    if settings.autosave {
-        crate::settings::save_screenshot(&capture.image, &settings.save_directory)?;
-    }
+    let saved = settings
+        .autosave
+        .then(|| crate::settings::save_screenshot(&capture.image, &settings.save_directory))
+        .transpose()?;
     crate::clipboard::copy_image(&capture.image)?;
     if settings.notify_copy {
-        notify_copy(false);
+        notify(crate::copy_notification::Notice::Copied { text: false, saved });
     }
     Ok(())
 }
@@ -636,15 +666,17 @@ impl TrayState {
         }
     }
 
-    fn notify_copy(&mut self, text: bool) {
-        if !self.settings.notify_copy {
+    fn notify(&mut self, notice_data: crate::copy_notification::Notice) {
+        if matches!(notice_data, crate::copy_notification::Notice::Copied { .. })
+            && !self.settings.notify_copy
+        {
             return;
         }
         if self.copy_notice.is_none() {
             self.copy_notice = crate::copy_notification::CopyNotification::new().ok();
         }
         if let Some(notice) = &mut self.copy_notice {
-            let _ = notice.show(text);
+            let _ = notice.show(&notice_data);
         }
     }
 
@@ -687,6 +719,10 @@ impl TrayState {
     }
 
     fn capture(&mut self, live: bool) {
+        self.capture_mode(if live { "--detach" } else { "--capture" });
+    }
+
+    fn capture_mode(&mut self, mode: &str) {
         if let Some(child) = &mut self.child
             && matches!(child.try_wait(), Ok(None))
         {
@@ -695,7 +731,7 @@ impl TrayState {
         }
         match std::env::current_exe().and_then(|exe| {
             Command::new(exe)
-                .arg(if live { "--detach" } else { "--capture" })
+                .arg(mode)
                 .creation_flags(0x08000000)
                 .spawn()
         }) {
@@ -721,8 +757,31 @@ impl Drop for TrayState {
         if let Some(child) = &mut self.child
             && matches!(child.try_wait(), Ok(None))
         {
-            let _ = child.kill();
-            let _ = child.wait();
+            // Give an active recorder time to finalize its MP4/GIF before exit.
+            unsafe extern "system" fn close_child(
+                window: HWND,
+                parameter: LPARAM,
+            ) -> windows::core::BOOL {
+                unsafe {
+                    let mut process = 0;
+                    GetWindowThreadProcessId(window, Some(&mut process));
+                    if process == parameter.0 as u32 && IsWindowVisible(window).as_bool() {
+                        let mut title = [0u16; 32];
+                        let length = GetWindowTextW(window, &mut title);
+                        if String::from_utf16_lossy(&title[..length as usize]) == "FastShot" {
+                            let _ = PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                    true.into()
+                }
+            }
+            unsafe {
+                let _ = EnumWindows(Some(close_child), LPARAM(child.id() as isize));
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
         if let Some(child) = &mut self.quick_child
             && matches!(child.try_wait(), Ok(None))
@@ -789,7 +848,25 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
                 LRESULT(isize::from(restored))
             }
             COPY_NOTIFICATION => {
-                state.notify_copy(wp.0 != 0);
+                state.notify(crate::copy_notification::Notice::Copied {
+                    text: wp.0 != 0,
+                    saved: None,
+                });
+                LRESULT(0)
+            }
+            WM_COPYDATA => {
+                if let Some(data) = (lp.0 as *const NoticePacket).as_ref()
+                    && data.tag == NOTICE_DATA
+                    && !data.bytes.is_null()
+                    && data.size <= 65_536
+                    && let Ok(notice) = serde_json::from_slice(std::slice::from_raw_parts(
+                        data.bytes.cast::<u8>(),
+                        data.size as usize,
+                    ))
+                {
+                    state.notify(notice);
+                    return LRESULT(1);
+                }
                 LRESULT(0)
             }
             SETTINGS_CHANGED => {
@@ -818,6 +895,10 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
             }
             WM_COMMAND if wp.0 & 0xffff == MENU_DRAW => {
                 state.capture(true);
+                LRESULT(0)
+            }
+            WM_COMMAND if wp.0 & 0xffff == MENU_VIDEO => {
+                state.capture_mode("--video");
                 LRESULT(0)
             }
             WM_HOTKEY | CAPTURE_MESSAGE => {
@@ -854,6 +935,12 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
                             );
                             let _ =
                                 AppendMenuW(menu, MF_STRING, MENU_DRAW, w!("Рисовать на экране"));
+                            let _ = AppendMenuW(
+                                menu,
+                                MF_STRING,
+                                MENU_VIDEO,
+                                w!("Записать видео области"),
+                            );
                             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
                             let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, w!("Настройки…"));
                             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
@@ -884,6 +971,9 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
                             }
                             if command == MENU_DRAW {
                                 state.capture(true);
+                            }
+                            if command == MENU_VIDEO {
+                                state.capture_mode("--video");
                             }
                             if command == MENU_QUICK_CAPTURE {
                                 state.quick_capture();

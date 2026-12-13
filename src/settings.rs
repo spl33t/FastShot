@@ -40,10 +40,11 @@ pub enum Action {
     SelectAll,
     Delete,
     CaptureScreen,
+    Step,
 }
 
 impl Action {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::Capture,
         Self::Move,
         Self::Pen,
@@ -60,6 +61,7 @@ impl Action {
         Self::SelectAll,
         Self::Delete,
         Self::CaptureScreen,
+        Self::Step,
     ];
 
     pub fn title(self) -> &'static str {
@@ -73,13 +75,14 @@ impl Action {
             Self::Rectangle => "Прямоугольник",
             Self::Highlighter => "Маркер",
             Self::Text => "Текст",
+            Self::Step => "Нумерация шагов",
             Self::Recognize => "Текст и QR (OCR)",
             Self::Copy => "Копировать результат",
             Self::Save => "Сохранить снимок",
             Self::Undo => "Отменить",
             Self::Redo => "Повторить",
             Self::SelectAll => "Выделить текст OCR",
-            Self::Delete => "Удалить надпись",
+            Self::Delete => "Удалить объект",
         }
     }
 
@@ -94,6 +97,7 @@ impl Action {
             Self::Rectangle => (b'R' as u16, false),
             Self::Highlighter => (b'H' as u16, false),
             Self::Text => (b'T' as u16, false),
+            Self::Step => (b'N' as u16, false),
             Self::Recognize => (b'O' as u16, true),
             Self::Copy => (b'C' as u16, true),
             Self::Save => (b'S' as u16, true),
@@ -293,6 +297,7 @@ pub struct Settings {
     pub auto_update: bool,
     pub hotkeys: BTreeMap<Action, Hotkey>,
     pub palette_position: Option<[f32; 2]>,
+    pub recording: crate::recording::Preferences,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -317,6 +322,7 @@ impl Default for Settings {
             notify_copy: true,
             auto_update: true,
             palette_position: None,
+            recording: crate::recording::Preferences::default(),
             hotkeys: Action::ALL
                 .into_iter()
                 .map(|action| (action, action.default_binding()))
@@ -640,6 +646,10 @@ pub(crate) mod tests {
         settings.palette_position = Some([40.0, 75.0]);
         settings.include_cursor = true;
         settings.notify_copy = false;
+        settings.recording.format = crate::recording::Format::Gif;
+        settings.recording.system_audio = false;
+        settings.recording.microphone_id = Some("selected-test-microphone".into());
+        settings.recording.include_cursor = false;
         settings.hotkeys.insert(
             Action::CaptureScreen,
             Hotkey {
@@ -667,6 +677,13 @@ pub(crate) mod tests {
         assert_eq!(loaded.palette_position, settings.palette_position);
         assert!(loaded.include_cursor);
         assert!(!loaded.notify_copy);
+        assert_eq!(loaded.recording.format, crate::recording::Format::Gif);
+        assert!(!loaded.recording.system_audio);
+        assert_eq!(
+            loaded.recording.microphone_id.as_deref(),
+            Some("selected-test-microphone")
+        );
+        assert!(!loaded.recording.include_cursor);
         assert_eq!(
             loaded.binding(Action::CaptureScreen),
             settings.binding(Action::CaptureScreen)

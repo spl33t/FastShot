@@ -181,8 +181,8 @@ pub fn enforce(owner: HWND, first_frame: bool) {
         }
         let mut above_root = true;
         let mut palette_above = false;
-        let mut controller = None;
-        let mut controller_above = false;
+        let mut overlay_anchor = None;
+        let mut overlays_above = true;
         let mut covered = false;
         unsafe extern "system" fn collect(window: HWND, parameter: LPARAM) -> windows::core::BOOL {
             unsafe {
@@ -205,13 +205,13 @@ pub fn enforce(owner: HWND, first_frame: bool) {
             } else if window == palette {
                 palette_above = above_root;
             } else if IsWindowVisible(window).as_bool() && !cloaked(window) {
-                // The visible Stop/Restart controller must stay accessible in
-                // gated Windows tests; unmarked test fixtures use normal rules.
-                if !GetPropW(window, w!("FastShot.InteractiveTestController")).is_invalid() {
-                    if controller.is_none() {
-                        controller = Some(window);
-                        controller_above = above_root;
-                    }
+                // Native notices and the visible test controller are controls
+                // above the editor. Anchor below the lowest one in Z order.
+                if !GetPropW(window, w!("FastShot.InteractiveTestController")).is_invalid()
+                    || !GetPropW(window, w!("FastShot.Notification")).is_invalid()
+                {
+                    overlay_anchor = Some(window);
+                    overlays_above &= above_root;
                 } else if above_root
                     && GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize != 0
                 {
@@ -235,11 +235,11 @@ pub fn enforce(owner: HWND, first_frame: bool) {
             && !covered
             && topmost
             && (!palette_visible || palette_above)
-            && (controller.is_none() || controller_above)
+            && overlays_above
         {
             return;
         }
-        let anchor = controller.unwrap_or(HWND_TOPMOST);
+        let anchor = overlay_anchor.unwrap_or(HWND_TOPMOST);
         let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
         let _ = SetWindowPos(root, Some(anchor), 0, 0, 0, 0, flags);
         if palette_visible {

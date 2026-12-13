@@ -174,13 +174,22 @@ pub struct Presentation {
     window: NativeWindow,
     posted: Arc<AtomicBool>,
     palette: Arc<AtomicIsize>,
+    size_bar: Arc<AtomicIsize>,
 }
 
 impl Presentation {
     /// Keep the native floating palette owned by the canvas. Windows then keeps
     /// it above its transparent owner even when drawing focuses the canvas.
     pub fn own_palette(&self) {
-        let cached = HWND(self.palette.load(Ordering::Relaxed) as *mut _);
+        self.own_control("FastShot — Инструменты", &self.palette);
+    }
+
+    pub fn own_size_bar(&self) {
+        self.own_control("FastShot — Размер", &self.size_bar);
+    }
+
+    fn own_control(&self, title: &str, storage: &AtomicIsize) {
+        let cached = HWND(storage.load(Ordering::Relaxed) as *mut _);
         if !cached.is_invalid()
             && unsafe {
                 IsWindow(Some(cached)).as_bool()
@@ -192,6 +201,7 @@ impl Presentation {
         struct Find {
             root: HWND,
             found: Option<HWND>,
+            title: String,
         }
         unsafe extern "system" fn find(window: HWND, parameter: LPARAM) -> windows::core::BOOL {
             unsafe {
@@ -201,9 +211,7 @@ impl Presentation {
                 if process == GetCurrentProcessId() && window != state.root {
                     let mut title = [0u16; 128];
                     let length = GetWindowTextW(window, &mut title);
-                    if String::from_utf16_lossy(&title[..length as usize])
-                        == "FastShot — Инструменты"
-                    {
+                    if String::from_utf16_lossy(&title[..length as usize]) == state.title {
                         state.found = Some(window);
                         return false.into();
                     }
@@ -213,11 +221,17 @@ impl Presentation {
         }
         unsafe {
             let root = HWND(self.window.0 as *mut _);
-            let mut state = Find { root, found: None };
+            let mut state = Find {
+                root,
+                found: None,
+                title: title.to_owned(),
+            };
             let _ = EnumWindows(Some(find), LPARAM((&mut state as *mut Find) as isize));
             if let Some(window) = state.found {
-                self.palette.store(window.0 as isize, Ordering::Relaxed);
-                crate::window_stack::remember_palette(root, window);
+                storage.store(window.0 as isize, Ordering::Relaxed);
+                if title == "FastShot — Инструменты" {
+                    crate::window_stack::remember_palette(root, window);
+                }
                 if GetWindow(window, GW_OWNER).ok() != Some(root) {
                     SetWindowLongPtrW(window, GWLP_HWNDPARENT, root.0 as isize);
                     let _ = SetWindowPos(
@@ -229,6 +243,10 @@ impl Presentation {
                         0,
                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                     );
+                }
+                let mut affinity = 0;
+                if GetWindowDisplayAffinity(root, &mut affinity).is_ok() && affinity != 0 {
+                    let _ = SetWindowDisplayAffinity(window, WINDOW_DISPLAY_AFFINITY(affinity));
                 }
             }
         }
@@ -352,6 +370,61 @@ impl Presentation {
         }
     }
 
+    pub fn exclude_from_recording(&self, exclude: bool) -> Result<()> {
+        self.own_palette();
+        self.own_size_bar();
+        let windows = [
+            HWND(self.window.0 as *mut _),
+            HWND(self.palette.load(Ordering::Relaxed) as *mut _),
+            HWND(self.size_bar.load(Ordering::Relaxed) as *mut _),
+        ];
+        for window in windows
+            .into_iter()
+            .filter(|window| unsafe { IsWindow(Some(*window)).as_bool() })
+        {
+            if let Err(error) = unsafe {
+                SetWindowDisplayAffinity(
+                    window,
+                    if exclude {
+                        WDA_EXCLUDEFROMCAPTURE
+                    } else {
+                        WDA_NONE
+                    },
+                )
+            } {
+                if exclude {
+                    for window in windows
+                        .into_iter()
+                        .filter(|window| unsafe { IsWindow(Some(*window)).as_bool() })
+                    {
+                        unsafe {
+                            let _ = SetWindowDisplayAffinity(window, WDA_NONE);
+                        }
+                    }
+                }
+                return Err(error).context("Не удалось исключить панель из видео. Для записи требуется Windows 10 версии 2004 или новее.");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn recording_state(&self, state: isize) {
+        unsafe {
+            let window = HWND(self.window.0 as *mut _);
+            if GetPropW(window, w!("FastShot.Recording.State")).0 as isize != state {
+                if state == 0 {
+                    let _ = RemovePropW(window, w!("FastShot.Recording.State"));
+                } else {
+                    let _ = SetPropW(
+                        window,
+                        w!("FastShot.Recording.State"),
+                        Some(HANDLE(state as *mut _)),
+                    );
+                }
+            }
+        }
+    }
+
     pub fn prepare(owner: NativeWindow, window: NativeWindow, capture: &Capture) -> Result<Self> {
         unsafe {
             let hwnd = HWND(window.0 as *mut _);
@@ -394,6 +467,7 @@ impl Presentation {
             window,
             posted: Arc::new(AtomicBool::new(false)),
             palette: Arc::new(AtomicIsize::new(0)),
+            size_bar: Arc::new(AtomicIsize::new(0)),
         })
     }
 

@@ -134,11 +134,11 @@ Invoke-InteractiveScenario $taskInteractiveSession 'Настройки, горя
     $taskSettingsWindow = [SettingsProbe]::Find($taskSettingsProcess.Id,'FastShotSettings')
     if (-not [SettingsProbe]::IsWindowVisible($taskSettingsWindow)) { throw 'Settings are not visible' }
     if (([SettingsProbe]::GetWindowLongPtrW($taskSettingsWindow,-16).ToInt64() -band 0xc80000) -ne 0xc80000) { throw 'Missing standard caption or system menu' }
-    if ([SettingsProbe]::Count($taskSettingsWindow,'msctls_hotkey32') -ne 16) { throw 'Expected 16 standard Windows hotkey controls' }
+    if ([SettingsProbe]::Count($taskSettingsWindow,'msctls_hotkey32') -ne 17) { throw 'Expected 17 standard Windows hotkey controls' }
     [void][SettingsProbe]::PostMessageW($taskWindow,0x111,[IntPtr]3,[IntPtr]::Zero)
     Start-Sleep -Milliseconds 200
     if (@(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($taskTray.Id)" | Where-Object { $_.CommandLine -match '--settings' }).Count -ne 1) { throw 'Settings opened twice' }
-    Write-Output 'Native settings from tray, one window, 16 hotkey fields: OK'
+    Write-Output 'Native settings from tray, one window, 17 hotkey fields: OK'
     $taskFolder = Join-Path $taskOutput ([string]([char]0x441)+[char]0x43d+[char]0x438+[char]0x43c+[char]0x43a+[char]0x438)
     [void][SettingsProbe]::SetText([SettingsProbe]::GetDlgItem($taskSettingsWindow,21),0x0c,[IntPtr]::Zero,$taskFolder)
     if ([SettingsProbe]::SendMessageW([SettingsProbe]::GetDlgItem($taskSettingsWindow,20),0xf0,[IntPtr]::Zero,[IntPtr]::Zero).ToInt32() -ne 1) { Click-Button $taskSettingsWindow 20 }

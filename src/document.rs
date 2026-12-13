@@ -1,3 +1,4 @@
+use crate::steps::Step;
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont, point};
 use anyhow::{Context, Result, bail};
 use image::{Rgba, RgbaImage};
@@ -280,6 +281,7 @@ pub struct Document {
     pub base: RgbaImage,
     pub notes: Vec<TextNote>,
     pub marks: Vec<Mark>,
+    pub steps: Vec<Step>,
     pub undo: Vec<Snapshot>,
     pub redo: Vec<Snapshot>,
 }
@@ -288,6 +290,7 @@ pub struct Document {
 pub struct Snapshot {
     pub notes: Vec<TextNote>,
     pub marks: Vec<Mark>,
+    pub steps: Vec<Step>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -480,6 +483,7 @@ impl Document {
             base,
             notes: Vec::new(),
             marks: Vec::new(),
+            steps: Vec::new(),
             undo: Vec::new(),
             redo: Vec::new(),
         }
@@ -495,6 +499,7 @@ impl Document {
                 .cloned()
                 .collect(),
             marks: self.marks.clone(),
+            steps: self.steps.clone(),
         }
     }
 
@@ -511,6 +516,7 @@ impl Document {
                 .cloned()
                 .collect(),
             marks: self.marks.clone(),
+            steps: self.steps.clone(),
         }
     }
 
@@ -527,6 +533,7 @@ impl Document {
             self.redo.push(self.snapshot());
             self.notes = previous.notes;
             self.marks = previous.marks;
+            self.steps = previous.steps;
         }
     }
 
@@ -535,11 +542,15 @@ impl Document {
             self.undo.push(self.snapshot());
             self.notes = next.notes;
             self.marks = next.marks;
+            self.steps = next.steps;
         }
     }
 
     pub fn flatten(&self, fonts: &Fonts) -> RgbaImage {
-        let mut output = self.base.clone();
+        self.flatten_over(self.base.clone(), fonts)
+    }
+
+    pub fn flatten_over(&self, mut output: RgbaImage, fonts: &Fonts) -> RgbaImage {
         for mark in &self.marks {
             let (raster, origin) = mark.rasterize();
             composite(
@@ -556,6 +567,11 @@ impl Document {
                 note.x.round() as i64,
                 note.y.round() as i64,
             );
+        }
+        for (index, step) in self.steps.iter().enumerate() {
+            let raster = step.rasterize(index + 1, fonts);
+            let origin = step.origin([raster.width(), raster.height()]);
+            composite(&mut output, &raster, origin[0] as i64, origin[1] as i64);
         }
         output
     }

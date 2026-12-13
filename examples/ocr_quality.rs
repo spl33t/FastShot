@@ -4,6 +4,9 @@ mod document;
 #[allow(dead_code)]
 #[path = "../src/ocr.rs"]
 mod ocr;
+#[allow(dead_code)]
+#[path = "../src/steps.rs"]
+mod steps;
 
 use anyhow::Result;
 use document::{Fonts, TextNote};

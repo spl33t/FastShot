@@ -49,12 +49,15 @@ function Invoke-InteractiveScenario([object]$Session, [string]$Name, [string]$De
 
 # Keep an OS handle to processes we create. Stop never targets a pre-existing app.
 function Start-InteractiveProcess {
-    param([object]$Session, [string]$FilePath, [string[]]$ArgumentList, [string]$WorkingDirectory, [string]$WindowStyle = 'Hidden', [switch]$PassThru)
+    param([object]$Session, [string]$FilePath, [string[]]$ArgumentList, [string]$WorkingDirectory, [string]$WindowStyle = 'Hidden', [string]$RedirectStandardOutput, [string]$RedirectStandardError, [switch]$PassThru)
     $Session.RequireActive()
     $launch = @{FilePath=$FilePath; WindowStyle=$WindowStyle; PassThru=$true}
     if ($ArgumentList) { $launch.ArgumentList=$ArgumentList }
     if ($WorkingDirectory) { $launch.WorkingDirectory=$WorkingDirectory }
+    if ($RedirectStandardOutput) { $launch.RedirectStandardOutput=$RedirectStandardOutput }
+    if ($RedirectStandardError) { $launch.RedirectStandardError=$RedirectStandardError }
     $ownedProcess = Start-Process @launch
+    $null = $ownedProcess.Handle
     try { $Session.RegisterProcess($ownedProcess) }
     catch { if (-not $ownedProcess.HasExited) { $ownedProcess.Kill() }; throw }
     if ($PassThru) { return $ownedProcess }

@@ -37,6 +37,12 @@ const UPDATE_STATUS: usize = 44;
 const RELEASE_NOTES: usize = 45;
 const RELEASE_TITLE: usize = 46;
 const HOTKEY_NOTICE: usize = 47;
+const RECORD_SYSTEM: usize = 50;
+const RECORD_MIC: usize = 51;
+const RECORD_DEVICE: usize = 52;
+const RECORD_REFRESH: usize = 53;
+const RECORD_CURSOR: usize = 54;
+const RECORD_FORMAT: usize = 55;
 const UPDATES_TIMER: usize = 0xf502;
 
 struct Control {
@@ -59,6 +65,7 @@ struct Window {
     updates_loaded: bool,
     update_display: String,
     hotkey_notice: String,
+    microphones: Vec<crate::recording::Microphone>,
 }
 
 impl Window {
@@ -120,7 +127,7 @@ impl Window {
             [12, 12, 666, 346],
             None,
         )?;
-        for (index, title) in ["Основные", "Горячие клавиши", "Обновления"]
+        for (index, title) in ["Основные", "Горячие клавиши", "Обновления", "Видео"]
             .iter()
             .enumerate()
         {
@@ -172,7 +179,7 @@ impl Window {
                 Some(0),
             )?;
         }
-        self.label("Папка сохранения скриншотов", [30, 151, 600, 20], 0)?;
+        self.label("Папка сохранения снимков и видео", [30, 151, 600, 20], 0)?;
         self.add(
             w!("EDIT"),
             "",
@@ -229,7 +236,7 @@ impl Window {
         )?;
         for (global, title, rect, first_row, rows) in [
             (true, "Захват экрана", [24, 77, 642, 54], 98, 1),
-            (false, "Редактор", [24, 140, 642, 208], 162, 7),
+            (false, "Редактор", [24, 140, 642, 234], 162, 8),
         ] {
             self.add(
                 w!("BUTTON"),
@@ -319,12 +326,66 @@ impl Window {
             Some(2),
         )?;
         self.label("Загрузка идёт в фоне. Обновление применяется при следующем запуске FastShot. Для установки сейчас нажмите кнопку перезапуска.", [30, 316, 625, 34], 2)?;
+        for (id, title, y) in [
+            (RECORD_SYSTEM, "Записывать системный звук", 58),
+            (RECORD_MIC, "Записывать микрофон", 92),
+            (RECORD_CURSOR, "Показывать курсор в видео", 212),
+        ] {
+            self.add(
+                w!("BUTTON"),
+                title,
+                WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+                id,
+                [30, y, 610, 25],
+                Some(3),
+            )?;
+        }
+        self.label("Микрофон", [30, 135, 600, 22], 3)?;
+        self.add(
+            w!("COMBOBOX"),
+            "",
+            WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
+            RECORD_DEVICE,
+            [30, 163, 515, 240],
+            Some(3),
+        )?;
+        self.add(
+            w!("BUTTON"),
+            "Обновить",
+            WS_TABSTOP,
+            RECORD_REFRESH,
+            [555, 163, 100, 26],
+            Some(3),
+        )?;
+        self.label("Формат записи", [30, 260, 150, 22], 3)?;
+        let format = self.add(
+            w!("COMBOBOX"),
+            "",
+            WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
+            RECORD_FORMAT,
+            [185, 257, 470, 120],
+            Some(3),
+        )?;
+        for title in ["MP4 — видео со звуком", "GIF — анимация без звука"]
+        {
+            let title = HSTRING::from(title);
+            unsafe {
+                SendMessageW(
+                    format,
+                    CB_ADDSTRING,
+                    None,
+                    Some(LPARAM(title.as_ptr() as isize)),
+                );
+            }
+        }
+        self.label("В MP4 системный звук и микрофон сводятся в одну дорожку. Формат и источники звука также можно выбрать перед записью.", [30, 305, 620, 42], 3)?;
+        self.refresh_microphones();
         self.add(
             w!("STATIC"),
             "",
             WINDOW_STYLE(0),
             HOTKEY_NOTICE,
-            [12, 365, 666, 38],
+            [12, 378, 666, 32],
             None,
         )?;
         self.button("По умолчанию", DEFAULTS, [12, 418, 136, 28])?;
@@ -357,6 +418,9 @@ impl Window {
                 (INCLUDE_CURSOR, self.settings.include_cursor),
                 (NOTIFY_COPY, self.settings.notify_copy),
                 (AUTO_UPDATE, self.settings.auto_update),
+                (RECORD_SYSTEM, self.settings.recording.system_audio),
+                (RECORD_MIC, self.settings.recording.microphone),
+                (RECORD_CURSOR, self.settings.recording.include_cursor),
             ] {
                 SendMessageW(
                     self.control(id),
@@ -390,6 +454,28 @@ impl Window {
                 None,
             );
             let _ = EnableWindow(self.control(WHEN), self.settings.autosave);
+            let selected = self
+                .settings
+                .recording
+                .microphone_id
+                .as_ref()
+                .and_then(|id| self.microphones.iter().position(|device| &device.id == id))
+                .map(|index| index + 1)
+                .unwrap_or(0);
+            SendMessageW(
+                self.control(RECORD_DEVICE),
+                CB_SETCURSEL,
+                Some(WPARAM(selected)),
+                None,
+            );
+            SendMessageW(
+                self.control(RECORD_FORMAT),
+                CB_SETCURSEL,
+                Some(WPARAM(usize::from(
+                    self.settings.recording.format == crate::recording::Format::Gif,
+                ))),
+                None,
+            );
             for (action, window) in &self.hotkeys {
                 SendMessageW(
                     *window,
@@ -418,6 +504,26 @@ impl Window {
                 SendMessageW(self.control(NOTIFY_COPY), BM_GETCHECK, None, None).0 == 1;
             settings.auto_update =
                 SendMessageW(self.control(AUTO_UPDATE), BM_GETCHECK, None, None).0 == 1;
+            settings.recording.system_audio =
+                SendMessageW(self.control(RECORD_SYSTEM), BM_GETCHECK, None, None).0 == 1;
+            settings.recording.microphone =
+                SendMessageW(self.control(RECORD_MIC), BM_GETCHECK, None, None).0 == 1;
+            settings.recording.include_cursor =
+                SendMessageW(self.control(RECORD_CURSOR), BM_GETCHECK, None, None).0 == 1;
+            let selected = SendMessageW(self.control(RECORD_DEVICE), CB_GETCURSEL, None, None).0;
+            settings.recording.microphone_id = if selected > 0 {
+                self.microphones
+                    .get(selected as usize - 1)
+                    .map(|device| device.id.clone())
+            } else {
+                None
+            };
+            settings.recording.format =
+                if SendMessageW(self.control(RECORD_FORMAT), CB_GETCURSEL, None, None).0 == 1 {
+                    crate::recording::Format::Gif
+                } else {
+                    crate::recording::Format::Mp4
+                };
             settings.autosave_when =
                 if SendMessageW(self.control(WHEN), CB_GETCURSEL, None, None).0 == 1 {
                     AutosaveWhen::Selection
@@ -431,6 +537,42 @@ impl Window {
                 );
             }
             settings
+        }
+    }
+
+    fn refresh_microphones(&mut self) {
+        self.microphones = crate::recording::microphones().unwrap_or_default();
+        if let Some(id) = &self.settings.recording.microphone_id
+            && !self.microphones.iter().any(|device| &device.id == id)
+        {
+            self.microphones.push(crate::recording::Microphone {
+                id: id.clone(),
+                name: "Выбранный микрофон сейчас недоступен".into(),
+            });
+        }
+        unsafe {
+            let combo = self.control(RECORD_DEVICE);
+            SendMessageW(combo, CB_RESETCONTENT, None, None);
+            for name in std::iter::once("Микрофон по умолчанию в Windows")
+                .chain(self.microphones.iter().map(|device| device.name.as_str()))
+            {
+                let name = HSTRING::from(name);
+                SendMessageW(
+                    combo,
+                    CB_ADDSTRING,
+                    None,
+                    Some(LPARAM(name.as_ptr() as isize)),
+                );
+            }
+            let selected = self
+                .settings
+                .recording
+                .microphone_id
+                .as_ref()
+                .and_then(|id| self.microphones.iter().position(|device| &device.id == id))
+                .map(|index| index + 1)
+                .unwrap_or(0);
+            SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(selected)), None);
         }
     }
 
@@ -710,6 +852,12 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wp: WPARAM, lp: 
                             SendMessageW(state.control(AUTOSAVE), BM_GETCHECK, None, None).0 == 1;
                         let _ = EnableWindow(state.control(WHEN), enabled);
                     }
+                    RECORD_REFRESH => {
+                        let previous = state.settings.clone();
+                        state.settings = state.read_values();
+                        state.refresh_microphones();
+                        state.settings = previous;
+                    }
                     CHECK_UPDATE | INSTALL_UPDATE => {
                         if let Err(error) = state.request_update(wp.0 & 0xffff == INSTALL_UPDATE) {
                             let _ = SetWindowTextW(
@@ -836,6 +984,7 @@ pub fn run() -> Result<()> {
             updates_loaded: false,
             update_display: String::new(),
             hotkey_notice: String::new(),
+            microphones: Vec::new(),
         });
         let class = WNDCLASSW {
             lpfnWndProc: Some(procedure),
