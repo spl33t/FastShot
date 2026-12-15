@@ -37,6 +37,8 @@ cargo test
 .\tools\verify-signing.ps1
 .\tools\verify-test-controller.ps1
 .\tools\measure-input-latency.ps1 -Executable .\target\overlay\release\fastshot.exe
+.\tools\measure-palette-drag.ps1 -Executable .\target\overlay\release\fastshot.exe
+.\tools\measure-palette-drag.ps1 -Executable .\target\overlay\release\fastshot.exe -Detach
 # Онлайн-проверка перевода двух учебных фраз:
 ./target/overlay/release/fastshot.exe --translation-smoke-check
 # Без окон и захвата рабочего стола: синтетические MP4/AAC и GIF.
@@ -86,6 +88,8 @@ Smoke-проверка сохраняет учебный PNG в `artifacts/demo.
 Обычные тесты, форматирование, Clippy и сборка выполняются в фоне. `verify-test-gate.ps1` проверяет границы таймеров и переходы состояний без системного ввода; `-ShowWindow` проверяет реальное окно, а `-TestRetry` — намеренный сбой и настоящий повтор после 30 секунд. `verify-input-integrity.ps1` проверяет происхождение ввода и владение нажатиями; `-TestCleanup` также проверяет освобождение Ctrl и кнопки мыши, остановку и рестарт через видимое окно.
 
 Нативная проверка перетаскивания панели ждёт `GUI_INMOVESIZE`, записывает исходную точку и проверяет итог с допуском **2 физических пикселя**. Каждый повтор начинает сценарий с чистыми данными. Общие механизмы находятся в `tools/interactive-test-gate.ps1`, `InteractiveTestGate.cs`, `InteractiveInputMonitor.cs` и `TestRunState.cs`.
+
+`measure-palette-drag.ps1` также записывает траекторию окна и указателя с интервалом 1 мс. Четыре перетаскивания в разные стороны показывают максимальный обратный скачок и ошибку конечной позиции в физических пикселях. Параметр `-Detach` повторяет замер в живом режиме. JSON с исходными отсчётами сохраняется в `artifacts/palette-drag-measurements`; это позволяет обнаружить дрожание даже при правильной конечной позиции.
 
 `verify-detach.ps1` открывает синтетическое окно с анимацией и кнопками. Он проверяет живой фон, рисование поверх него, управление окном первым инструментом, передачу Esc, возврат к рисованию, сохранение свежего кадра без панели и повторной отрисовки аннотаций, а также возврат к замороженному редактору.
 

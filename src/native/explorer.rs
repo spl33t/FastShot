@@ -41,6 +41,28 @@ pub(super) fn reveal_file(path: &Path) {
         });
 }
 
+pub(super) fn open_directory(path: &Path) -> Result<()> {
+    std::fs::create_dir_all(path).context("Не удалось создать папку сохранения")?;
+    let path = path
+        .canonicalize()
+        .context("Не удалось найти папку сохранения")?;
+    let parameters = HSTRING::from(format!("/n,\"{}\"", shell_path(&path).display()));
+    let launched = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            w!("explorer.exe"),
+            &parameters,
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    if launched.0 as isize <= 32 {
+        bail!("Проводник не запущен: {}", launched.0 as isize);
+    }
+    Ok(())
+}
+
 struct Apartment;
 impl Drop for Apartment {
     fn drop(&mut self) {

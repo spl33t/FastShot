@@ -265,6 +265,7 @@ const UPDATES_TIMER: usize = 0xf501;
 const HOTKEY_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const MENU_QUICK_CAPTURE: usize = 5;
 const MENU_VIDEO: usize = 6;
+const MENU_OPEN_SAVE_DIRECTORY: usize = 7;
 static HOOK_WINDOW: AtomicIsize = AtomicIsize::new(0);
 static F12_DOWN: AtomicBool = AtomicBool::new(false);
 static HOOK_BINDINGS: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
@@ -695,6 +696,12 @@ impl TrayState {
         }
     }
 
+    fn open_save_directory(&self) {
+        if let Err(error) = explorer::open_directory(&self.settings.save_directory) {
+            show_error(&format!("Не удалось открыть папку сохранения: {error:#}"));
+        }
+    }
+
     fn open_settings(&mut self) {
         if let Some(child) = &mut self.settings_child
             && matches!(child.try_wait(), Ok(None))
@@ -889,6 +896,10 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
                 SetTimer(Some(hwnd), UPDATES_TIMER, 1, None);
                 LRESULT(0)
             }
+            WM_COMMAND if wp.0 & 0xffff == MENU_OPEN_SAVE_DIRECTORY => {
+                state.open_save_directory();
+                LRESULT(0)
+            }
             WM_COMMAND if wp.0 & 0xffff == MENU_SETTINGS => {
                 state.open_settings();
                 LRESULT(0)
@@ -942,6 +953,12 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
                                 w!("Записать видео области"),
                             );
                             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+                            let _ = AppendMenuW(
+                                menu,
+                                MF_STRING,
+                                MENU_OPEN_SAVE_DIRECTORY,
+                                w!("Открыть папку сохранения"),
+                            );
                             let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, w!("Настройки…"));
                             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
                             let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT, w!("Выход"));
@@ -965,6 +982,9 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
                             if command == MENU_EXIT {
                                 state.done = true;
                                 PostQuitMessage(0);
+                            }
+                            if command == MENU_OPEN_SAVE_DIRECTORY {
+                                state.open_save_directory();
                             }
                             if command == MENU_SETTINGS {
                                 state.open_settings();

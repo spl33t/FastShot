@@ -2736,15 +2736,20 @@ impl ScreenText {
         self.palette_rect = Some(Rect::from_min_size(position, size));
         let desktop_origin =
             ctx.input(|input| input.viewport().outer_rect.unwrap_or(screen).min - screen.min);
-        let builder = egui::ViewportBuilder::default()
+        let mut builder = egui::ViewportBuilder::default()
             .with_title("FastShot — Инструменты")
             .with_inner_size(size)
-            .with_position(position + desktop_origin)
             .with_decorations(false)
             .with_resizable(false)
             .with_always_on_top()
             .with_taskbar(false)
             .with_active(false);
+        // Windows owns the position until its native drag loop has ended.
+        // Feeding the previous frame's outer_rect back into the builder makes
+        // egui issue OuterPosition commands that pull against the pointer.
+        if !self.palette_dragging {
+            builder = builder.with_position(position + desktop_origin);
+        }
         ctx.show_viewport_immediate(palette_id(), builder, |palette, class| {
             let embedded = class == egui::ViewportClass::Embedded;
             if !embedded {
@@ -3975,6 +3980,111 @@ mod tests {
                 .unwrap()
                 .intersects(app.text_input_rect.unwrap())
         );
+    }
+
+    #[test]
+    fn native_palette_drag_leaves_window_position_to_windows_until_release() {
+        use std::{cell::RefCell, rc::Rc};
+
+        struct NativePalette {
+            position: Pos2,
+            events: Vec<egui::Event>,
+            builder: egui::ViewportBuilder,
+            commands: Vec<egui::ViewportCommand>,
+        }
+
+        let (ctx, mut app) = ocr_app();
+        app.select_tool(Tool::Move);
+        app.palette_selection = app.selection;
+        let anchor = Pos2::new(100.0, 100.0);
+        app.palette_position = Some(anchor);
+        let native = Rc::new(RefCell::new(NativePalette {
+            position: anchor,
+            events: Vec::new(),
+            builder: egui::ViewportBuilder::default(),
+            commands: Vec::new(),
+        }));
+        let renderer = native.clone();
+        ctx.set_embed_viewports(false);
+        egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
+            let (position, events, size) = {
+                let mut native = renderer.borrow_mut();
+                let (commands, _) = native.builder.patch(viewport.builder);
+                native.commands = commands;
+                (
+                    native.position,
+                    std::mem::take(&mut native.events),
+                    native.builder.inner_size.unwrap(),
+                )
+            };
+            let mut input = egui::RawInput {
+                viewport_id: viewport.ids.this,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                events,
+                ..Default::default()
+            };
+            input.viewports.insert(
+                viewport.ids.this,
+                egui::ViewportInfo {
+                    parent: Some(viewport.ids.parent),
+                    outer_rect: Some(Rect::from_min_size(position, size)),
+                    inner_rect: Some(Rect::from_min_size(position, size)),
+                    ..Default::default()
+                },
+            );
+            let _ = ctx.run(input, |ctx| (viewport.viewport_ui_cb)(ctx));
+        });
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1040.0, 620.0));
+        let render = |app: &mut ScreenText| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| app.toolbars(ctx, screen),
+            );
+        };
+        for _ in 0..3 {
+            render(&mut app);
+        }
+        let button = |pressed| egui::Event::PointerButton {
+            pos: Pos2::new(280.0, 2.0),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        app.palette_dragging = true;
+        native.borrow_mut().events = vec![button(true)];
+        for position in [Pos2::new(150.0, 120.0), Pos2::new(220.0, 160.0)] {
+            native.borrow_mut().position = position;
+            render(&mut app);
+            assert!(app.palette_dragging);
+            assert_eq!(app.palette_position, Some(position));
+            assert!(
+                !native
+                    .borrow()
+                    .commands
+                    .iter()
+                    .any(|command| matches!(command, egui::ViewportCommand::OuterPosition(_))),
+                "A native drag must not be pulled back to a previous frame's position"
+            );
+        }
+        let dropped = Pos2::new(250.0, 180.0);
+        native.borrow_mut().position = dropped;
+        native.borrow_mut().events = vec![button(false)];
+        render(&mut app);
+        assert!(!app.palette_dragging);
+        assert_eq!(app.last_manual_palette_position, Some(dropped));
+        render(&mut app);
+        assert_eq!(app.palette_rect.unwrap().min, dropped);
+        for command in &native.borrow().commands {
+            if let egui::ViewportCommand::OuterPosition(position) = command {
+                assert_eq!(
+                    *position, dropped,
+                    "Releasing must not restore a stale anchor"
+                );
+            }
+        }
     }
 
     #[test]
