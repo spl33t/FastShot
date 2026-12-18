@@ -1,4 +1,4 @@
-﻿param([string]$Executable=(Join-Path $PSScriptRoot '..\target\overlay\release\fastshot.exe'),[ValidateSet('all','export','controls')][string]$Scenario='all')
+﻿param([string]$Executable=(Join-Path $PSScriptRoot '..\target\overlay\release\fastshot.exe'),[ValidateSet('all','export','controls','mouse')][string]$Scenario='all')
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'interactive-test-gate.ps1')
 Add-Type -AssemblyName System.Windows.Forms,System.Drawing
@@ -96,10 +96,10 @@ function Run-VideoUtility([string]$File,[string[]]$Arguments,[string]$Name){
  if($process.ExitCode -ne 0){throw "$Name failed: $([IO.File]::ReadAllText($stderr))"}
  return $stdout
 }
-function Start-VideoEditor([string]$Format,[bool]$Microphone,[bool]$SystemAudio=$true){
+function Start-VideoEditor([string]$Format,[bool]$Microphone,[bool]$SystemAudio=$true,[bool]$HighlightClicks=$false){
  if(-not [DetachProbe]::ActivateFixture()){throw [FastShot.Testing.TestEnvironmentException]::new('The synthetic fixture could not become the foreground application',$null)}
  if($null -ne $microphoneId -and $microphoneId -isnot [string]){throw 'The selected microphone must be a single endpoint ID'}
- $preferences=@{autostart=$false;auto_update=$false;notify_copy=$false;autosave=$true;autosave_when='copy';save_directory=$saved;recording=@{format=$Format;system_audio=$SystemAudio;microphone=$Microphone;microphone_id=$microphoneId;include_cursor=$false}}
+ $preferences=@{autostart=$false;auto_update=$false;notify_copy=$false;autosave=$true;autosave_when='copy';save_directory=$saved;recording=@{format=$Format;system_audio=$SystemAudio;microphone=$Microphone;microphone_id=$microphoneId;include_cursor=$false;highlight_clicks=$HighlightClicks}}
  if($Scenario -eq 'controls'){$preferences.notify_copy=$true;$preferences.hotkeys=@{capture=@{key=122;control=$true;alt=$true;shift=$true};capture_screen=@{key=121;control=$true;alt=$true;shift=$true}}}
  [IO.File]::WriteAllText((Join-Path $env:FASTSHOT_CONFIG_DIR 'settings.json'),($preferences|ConvertTo-Json -Depth 8),[Text.UTF8Encoding]::new($false))
  $script:editor=Start-InteractiveProcess -Session $session -FilePath $binary -ArgumentList '--video' -RedirectStandardError (Join-Path $attempt ($Format+'-editor-trace.err')) -PassThru
@@ -204,6 +204,48 @@ function Check-AnnotationFrame([string]$File,[double]$Time,[string]$Name,[bool]$
  }finally{$bitmap.Dispose()}
 }
 try {
+ if($Scenario -eq 'mouse'){
+  Invoke-InteractiveScenario $session 'Видео: ореол и удержание кнопок мыши' 'В учебном окне проверяются цвета трёх кнопок, перетаскивание и продолжение анимации после отпускания в MP4 и GIF, а также отключение эффекта.' {
+   $script:attempt=Join-Path $output ([Guid]::NewGuid().ToString('N'));[void][IO.Directory]::CreateDirectory($attempt)
+   $previousConfig=$env:FASTSHOT_CONFIG_DIR;$env:FASTSHOT_CONFIG_DIR=Join-Path $attempt 'config';[void][IO.Directory]::CreateDirectory($env:FASTSHOT_CONFIG_DIR)
+   $script:microphoneId=$null;$script:editor=$null
+   try{
+    [DetachProbe]::StartFixture();[DetachProbe]::ResizeFixture(1040,900);[DetachProbe]::FinalFrame()
+    foreach($case in @(@('mp4',$true),@('gif',$true),@('gif',$false))){
+     $format=[string]$case[0];$enabled=[bool]$case[1];$name=$format+'-'+$enabled.ToString().ToLowerInvariant()
+     $script:saved=[IO.Path]::GetFullPath((Join-Path $attempt $name))
+     Start-VideoEditor $format $false $false $enabled
+     [DetachProbe]::PaletteClick($palette,70,98)
+     Wait-Video {[VideoReadProbe]::State($canvas) -eq 3} ($name+' recording starts')
+     $clicks=[DetachProbe]::Clicks;[DetachProbe]::Click(120,90)
+     Wait-Video {[DetachProbe]::Clicks -eq $clicks+1} 'mouse hook preserves clicks in the underlying app'
+     [DetachProbe]::Approach(550,340)
+     [DetachProbe]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
+     try{
+      Delay-Video 350
+      [DetachProbe]::Move(600,340);Delay-Video 350
+     }finally{[DetachProbe]::mouse_event(4,0,0,0,[UIntPtr]::Zero)}
+     Delay-Video 650
+     foreach($button in @(@(650,8,16),@(750,32,64))){
+      [DetachProbe]::Approach($button[0],340)
+      [DetachProbe]::mouse_event([uint32]$button[1],0,0,0,[UIntPtr]::Zero)
+      try{Delay-Video 350}finally{[DetachProbe]::mouse_event([uint32]$button[2],0,0,0,[UIntPtr]::Zero)}
+      Delay-Video 650
+     }
+     [DetachProbe]::PaletteClick($palette,247,98)
+     Wait-Video {[VideoReadProbe]::State($canvas) -eq 0 -and @(Get-ChildItem -LiteralPath $saved -Filter ('*.'+$format)|Where-Object Name -NotMatch '\.recording\.').Count -eq 1} ($name+' recording saved')
+     $recording=@(Get-ChildItem -LiteralPath $saved -Filter ('*.'+$format)|Where-Object Name -NotMatch '\.recording\.')[0].FullName
+     Close-VideoEditor
+     [void](Run-VideoUtility $ffmpeg @('-v','error','-i',('"'+$recording+'"'),'-an','-fps_mode','passthrough','-pix_fmt','rgb24','-f','rawvideo',('"'+(Join-Path $attempt ($name+'.rgb'))+'"')) ($name+'-decode'))
+    }
+    [void](Run-VideoUtility $python @(('"'+(Join-Path $PSScriptRoot 'analyze-mouse-effects.py')+'"'),('"'+$attempt+'"')) 'mouse-effects-analysis')
+    Write-Output ('Mouse effects checks: OK; '+$attempt)
+   }finally{
+    [DetachProbe]::StopFixture();$session.CleanupAttemptProcesses();$env:FASTSHOT_CONFIG_DIR=$previousConfig
+   }
+  }
+  return
+ }
  if($Scenario -eq 'controls'){
   Invoke-InteractiveScenario $session 'Запись: рамка, звук и уведомления' 'Короткая проверка перемещения области, переключения обоих источников звука, панели и уведомлений. Используется учебное окно и тихий тестовый сигнал.' {
    $script:attempt=Join-Path $output ([Guid]::NewGuid().ToString('N'));[void][IO.Directory]::CreateDirectory($attempt)

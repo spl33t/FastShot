@@ -2,6 +2,8 @@ mod annotations;
 mod audio;
 mod capture;
 mod encoder;
+mod mouse_effects;
+mod mouse_input;
 
 pub use annotations::Scene;
 use anyhow::{Context, Result, bail};
@@ -76,6 +78,7 @@ pub struct Preferences {
     pub microphone: bool,
     pub microphone_id: Option<String>,
     pub include_cursor: bool,
+    pub highlight_clicks: bool,
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -85,6 +88,7 @@ impl Default for Preferences {
             microphone: true,
             microphone_id: None,
             include_cursor: true,
+            highlight_clicks: true,
         }
     }
 }
@@ -294,7 +298,7 @@ fn flush_audio(encoder: &mut encoder::Encoder, mixer: &mut audio::Mixer, until: 
 }
 
 fn run(
-    region: Region,
+    mut region: Region,
     preferences: Preferences,
     directory: &Path,
     commands: mpsc::Receiver<Command>,
@@ -337,6 +341,10 @@ fn run(
     )?;
     let mut capture = capture::DesktopFrames::new(region, size)?;
     let mut annotations = annotations::Renderer::new(scene);
+    let mouse = preferences
+        .highlight_clicks
+        .then(mouse_input::MouseInput::new)
+        .transpose()?;
     let mut mixer = audio::Mixer::default();
     let mut clock = Clock::default();
     let mut origin = audio::qpc_time()?;
@@ -358,6 +366,7 @@ fn run(
                     Command::Stop => return Ok(()),
                     Command::Move(position, crop) => {
                         capture.move_to(position);
+                        [region.x, region.y] = position;
                         annotations.move_crop(crop);
                     }
                     Command::Audio(system_enabled, microphone_enabled) if sound => {
@@ -409,6 +418,9 @@ fn run(
                     }
                     Command::Audio(_, _) => {}
                     Command::Pause(paused) if paused != clock.running_since.is_none() => {
+                        if let Some(mouse) = &mouse {
+                            mouse.pause(paused);
+                        }
                         if paused {
                             for (index, source) in
                                 [&mut system, &mut microphone].into_iter().enumerate()
@@ -442,8 +454,12 @@ fn run(
                 let elapsed = clock.elapsed(now);
                 if elapsed >= next_frame {
                     let time = (elapsed.as_nanos() / 100) as i64;
-                    let frame = capture.frame(preferences.include_cursor)?;
-                    annotations.composite(frame, size[0]);
+                    let frame = capture.frame(preferences.include_cursor, |frame| {
+                        annotations.composite(frame, size[0]);
+                        if let Some(mouse) = &mouse {
+                            mouse.composite(frame, size[0], region);
+                        }
+                    })?;
                     encoder.video(frame, time, duration)?;
                     video_end = time + duration;
                     next_frame = elapsed + Duration::from_nanos(1_000_000_000 / fps as u64);
@@ -469,6 +485,8 @@ fn run(
             thread::sleep(Duration::from_millis(5));
         }
     })();
+    // Stop observing input before potentially slow encoder finalization.
+    drop(mouse);
     if video_end == 0 {
         recording?;
         return Ok(None);
@@ -590,5 +608,6 @@ mod tests {
         assert!(Region { width: 0, ..region }.size(Format::Mp4).is_err());
         let preferences: Preferences = serde_json::from_str("{}").unwrap();
         assert!(preferences.system_audio && preferences.microphone && preferences.include_cursor);
+        assert!(preferences.highlight_clicks);
     }
 }

@@ -650,6 +650,7 @@ pub(crate) mod tests {
         settings.recording.system_audio = false;
         settings.recording.microphone_id = Some("selected-test-microphone".into());
         settings.recording.include_cursor = false;
+        settings.recording.highlight_clicks = false;
         settings.hotkeys.insert(
             Action::CaptureScreen,
             Hotkey {
@@ -684,6 +685,7 @@ pub(crate) mod tests {
             Some("selected-test-microphone")
         );
         assert!(!loaded.recording.include_cursor);
+        assert!(!loaded.recording.highlight_clicks);
         assert_eq!(
             loaded.binding(Action::CaptureScreen),
             settings.binding(Action::CaptureScreen)
@@ -697,6 +699,7 @@ pub(crate) mod tests {
         assert!(loaded.autosave);
         assert_eq!(loaded.palette_position, None);
         assert!(!loaded.include_cursor);
+        assert!(loaded.recording.highlight_clicks);
         assert!(loaded.notify_copy);
         assert_eq!(
             loaded.binding(Action::CaptureScreen),

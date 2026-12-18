@@ -68,7 +68,7 @@ impl DesktopFrames {
         [self.region.x, self.region.y] = position;
     }
 
-    pub fn frame(&mut self, cursor: bool) -> Result<&mut [u8]> {
+    pub fn frame(&mut self, cursor: bool, composite: impl FnOnce(&mut [u8])) -> Result<&mut [u8]> {
         unsafe {
             // Odd MP4 sizes are padded at the right/bottom, never stretched.
             std::ptr::write_bytes(
@@ -88,6 +88,13 @@ impl DesktopFrames {
                 SRCCOPY | CAPTUREBLT,
             )
             .context("Не удалось получить видеокадр")?;
+            // Finish GDI writes before touching the DIB from the CPU. Draw the
+            // cursor last so annotations and the halo cannot tint its pixels.
+            let _ = GdiFlush();
+            composite(slice::from_raw_parts_mut(
+                self.pixels,
+                self.size[0] as usize * self.size[1] as usize * 4,
+            ));
             if cursor && let Some(cursor) = crate::native::CapturedCursor::current()? {
                 cursor.draw(
                     self.memory,

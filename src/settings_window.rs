@@ -43,6 +43,7 @@ const RECORD_DEVICE: usize = 52;
 const RECORD_REFRESH: usize = 53;
 const RECORD_CURSOR: usize = 54;
 const RECORD_FORMAT: usize = 55;
+const RECORD_CLICKS: usize = 56;
 const UPDATES_TIMER: usize = 0xf502;
 
 struct Control {
@@ -330,6 +331,7 @@ impl Window {
             (RECORD_SYSTEM, "Записывать системный звук", 58),
             (RECORD_MIC, "Записывать микрофон", 92),
             (RECORD_CURSOR, "Показывать курсор в видео", 212),
+            (RECORD_CLICKS, "Подсвечивать нажатия мыши", 242),
         ] {
             self.add(
                 w!("BUTTON"),
@@ -357,13 +359,13 @@ impl Window {
             [555, 163, 100, 26],
             Some(3),
         )?;
-        self.label("Формат записи", [30, 260, 150, 22], 3)?;
+        self.label("Формат записи", [30, 280, 150, 22], 3)?;
         let format = self.add(
             w!("COMBOBOX"),
             "",
             WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
             RECORD_FORMAT,
-            [185, 257, 470, 120],
+            [185, 277, 470, 120],
             Some(3),
         )?;
         for title in ["MP4 — видео со звуком", "GIF — анимация без звука"]
@@ -378,7 +380,7 @@ impl Window {
                 );
             }
         }
-        self.label("В MP4 системный звук и микрофон сводятся в одну дорожку. Формат и источники звука также можно выбрать перед записью.", [30, 305, 620, 42], 3)?;
+        self.label("Ореол в видео: левая кнопка — фиолетовый, правая — оранжевый, средняя — голубой. При удержании сжимается, после отпускания расходится и исчезает.", [30, 315, 620, 42], 3)?;
         self.refresh_microphones();
         self.add(
             w!("STATIC"),
@@ -421,6 +423,7 @@ impl Window {
                 (RECORD_SYSTEM, self.settings.recording.system_audio),
                 (RECORD_MIC, self.settings.recording.microphone),
                 (RECORD_CURSOR, self.settings.recording.include_cursor),
+                (RECORD_CLICKS, self.settings.recording.highlight_clicks),
             ] {
                 SendMessageW(
                     self.control(id),
@@ -510,6 +513,8 @@ impl Window {
                 SendMessageW(self.control(RECORD_MIC), BM_GETCHECK, None, None).0 == 1;
             settings.recording.include_cursor =
                 SendMessageW(self.control(RECORD_CURSOR), BM_GETCHECK, None, None).0 == 1;
+            settings.recording.highlight_clicks =
+                SendMessageW(self.control(RECORD_CLICKS), BM_GETCHECK, None, None).0 == 1;
             let selected = SendMessageW(self.control(RECORD_DEVICE), CB_GETCURSEL, None, None).0;
             settings.recording.microphone_id = if selected > 0 {
                 self.microphones
