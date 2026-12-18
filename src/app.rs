@@ -955,6 +955,7 @@ impl ScreenText {
             && desktop
             && ((self.video.active() && !self.video.editing()) || self.tool == Tool::Pointer);
         let escape_enabled = !(desktop && self.selection.is_some() && self.tool == Tool::Pointer)
+            || (self.video.mode && !self.video.active())
             || self.color_editor.is_some();
         if escape_enabled != self.escape_enabled {
             if let Some(input) = &self.capture_input
@@ -3775,6 +3776,10 @@ impl ScreenText {
                 continue;
             }
             if (self.live || self.video.transparent()) && self.tool == Tool::Pointer {
+                if self.video.mode && !self.video.active() {
+                    self.close(ctx);
+                    return;
+                }
                 break;
             }
             // Before the first crop is committed there is no editor to return to.

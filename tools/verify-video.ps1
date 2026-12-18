@@ -1,4 +1,4 @@
-﻿param([string]$Executable=(Join-Path $PSScriptRoot '..\target\overlay\release\fastshot.exe'),[ValidateSet('all','export','controls','mouse')][string]$Scenario='all')
+﻿param([string]$Executable=(Join-Path $PSScriptRoot '..\target\overlay\release\fastshot.exe'),[ValidateSet('all','export','controls','mouse','escape')][string]$Scenario='all')
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'interactive-test-gate.ps1')
 Add-Type -AssemblyName System.Windows.Forms,System.Drawing
@@ -204,6 +204,64 @@ function Check-AnnotationFrame([string]$File,[double]$Time,[string]$Name,[bool]$
  }finally{$bitmap.Dispose()}
 }
 try {
+ if($Scenario -eq 'escape'){
+  Invoke-InteractiveScenario $session 'Видео: Esc до записи, во время записи и на паузе' 'На учебном окне проверяются закрытие камеры по Esc, сброс инструментов и передача Esc приложению во время записи. Проверка повторяется с Detach.' {
+   $script:attempt=Join-Path $output ([Guid]::NewGuid().ToString('N'));[void][IO.Directory]::CreateDirectory($attempt)
+   $previousConfig=$env:FASTSHOT_CONFIG_DIR;$env:FASTSHOT_CONFIG_DIR=Join-Path $attempt 'config';[void][IO.Directory]::CreateDirectory($env:FASTSHOT_CONFIG_DIR)
+   $script:microphoneId=$null;$script:editor=$null
+   function Reset-VideoToolWithEscape {
+    if(-not [DetachProbe]::ActivateFixture()){throw [FastShot.Testing.TestEnvironmentException]::new('The fixture could not take focus for the Escape check',$null)}
+    [DetachProbe]::PaletteClick($palette,61,15);[DetachProbe]::Approach(850,350)
+    Wait-Video {try{return [DetachProbe]::BrushSize() -gt 0}catch{return $false}} 'Pen before Escape'
+    [DetachProbe]::Escape()
+    Wait-Video {try{$null=[DetachProbe]::BrushSize();return $false}catch{return ([DetachProbe]::GetWindowLongPtrW($canvas,-20).ToInt64() -band 0x20) -eq 0}} 'first Escape resets Pen to Move'
+    [DetachProbe]::Escape()
+    Wait-Video {([DetachProbe]::GetWindowLongPtrW($canvas,-20).ToInt64() -band 0x20) -ne 0} 'second Escape switches Move to Pointer'
+   }
+   function Close-VideoWithEscape {
+    $before=[DetachProbe]::Escapes;[DetachProbe]::Escape()
+    Wait-Video {$editor.HasExited} 'idle camera closes on third Escape'
+    if($editor.ExitCode -ne 0 -or [DetachProbe]::Escapes -ne $before){throw 'Closing the idle camera failed or leaked Escape to the fixture'}
+    [DetachProbe]::Escape()
+    Wait-Video {[DetachProbe]::Escapes -eq $before+1} 'closed camera releases Escape to the fixture'
+   }
+   try{
+    [DetachProbe]::StartFixture();[DetachProbe]::ResizeFixture(1040,900);[DetachProbe]::FinalFrame()
+    foreach($detach in @($false,$true)){
+     $script:saved=[IO.Path]::GetFullPath((Join-Path $attempt ('escape-'+$detach)))
+     foreach($record in @($false,$true)){
+      Write-Output ("Escape case: Detach=$detach, recording=$record")
+      Start-VideoEditor 'mp4' $false $false
+      # The camera is already enabled; Detach preserves its mode.
+      if($detach){[DetachProbe]::PaletteClick($palette,15,40);Delay-Video 200}
+      if($record){
+       [DetachProbe]::PaletteClick($palette,70,98)
+       Wait-Video {[VideoReadProbe]::State($canvas) -eq 3} 'silent recording starts'
+      }
+      Reset-VideoToolWithEscape
+      if($record){
+       $before=[DetachProbe]::Escapes;[DetachProbe]::Escape()
+       Wait-Video {[DetachProbe]::Escapes -eq $before+1 -and [VideoReadProbe]::State($canvas) -eq 3} 'Escape reaches fixture while recording continues'
+       [DetachProbe]::PaletteClick($palette,182,98)
+       Wait-Video {[VideoReadProbe]::State($canvas) -eq 4} 'recording pauses'
+       if(-not [DetachProbe]::ActivateFixture()){throw [FastShot.Testing.TestEnvironmentException]::new('The fixture could not take focus while paused',$null)}
+       $before=[DetachProbe]::Escapes;[DetachProbe]::Escape()
+       Wait-Video {[DetachProbe]::Escapes -eq $before+1 -and [VideoReadProbe]::State($canvas) -eq 4} 'Escape reaches fixture without stopping paused recording'
+       [DetachProbe]::PaletteClick($palette,247,98)
+       Wait-Video {[VideoReadProbe]::State($canvas) -eq 0} 'explicit Stop finalizes recording'
+       if(-not [DetachProbe]::ActivateFixture()){throw [FastShot.Testing.TestEnvironmentException]::new('The fixture could not take focus after Stop',$null)}
+      }
+      Close-VideoWithEscape
+     }
+    }
+    @{idle_escape='passed';recording_escape='passed';paused_escape='passed';escape_after_stop='passed';detach='passed'}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $attempt 'result.json') -Encoding UTF8
+    Write-Output ('Video Escape checks: OK; '+$attempt)
+   }finally{
+    [DetachProbe]::StopFixture();$session.CleanupAttemptProcesses();$env:FASTSHOT_CONFIG_DIR=$previousConfig
+   }
+  }
+  return
+ }
  if($Scenario -eq 'mouse'){
   Invoke-InteractiveScenario $session 'Видео: ореол и удержание кнопок мыши' 'В учебном окне проверяются цвета трёх кнопок, перетаскивание и продолжение анимации после отпускания в MP4 и GIF, а также отключение эффекта.' {
    $script:attempt=Join-Path $output ([Guid]::NewGuid().ToString('N'));[void][IO.Directory]::CreateDirectory($attempt)

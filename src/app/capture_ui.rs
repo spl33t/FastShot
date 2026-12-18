@@ -542,7 +542,7 @@ mod tests {
     }
 
     #[test]
-    fn escape_resets_camera_tools_like_detach_and_never_stops_a_recording_from_the_pointer() {
+    fn escape_resets_camera_tools_and_closes_from_pointer_only_when_video_is_idle() {
         for detach in [false, true] {
             for active in [false, true] {
                 let (ctx, mut app) = ocr_app();
@@ -553,9 +553,13 @@ mod tests {
                     app.video.phase = Phase::Recording;
                 }
                 let mut time = 0.0;
-                for expected in [Tool::Move, Tool::Pointer, Tool::Pointer] {
+                for (expected, should_close) in [
+                    (Tool::Move, false),
+                    (Tool::Pointer, false),
+                    (Tool::Pointer, !active),
+                ] {
                     for pressed in [true, false] {
-                        frame(
+                        let output = frame_output(
                             &mut app,
                             &ctx,
                             &mut time,
@@ -567,12 +571,17 @@ mod tests {
                                 modifiers: egui::Modifiers::NONE,
                             }],
                         );
+                        let closes = output.viewport_output.values().any(|viewport| {
+                            viewport.commands.contains(&egui::ViewportCommand::Close)
+                        });
+                        assert_eq!(closes, pressed && should_close);
                     }
                     assert_eq!(app.tool, expected);
                     assert_eq!(app.video.active(), active);
                     assert!(!app.finish_next_frame);
                 }
-                assert!(app.mouse_passthrough && !app.escape_enabled);
+                assert!(app.mouse_passthrough);
+                assert_eq!(app.escape_enabled, !active);
             }
         }
     }
